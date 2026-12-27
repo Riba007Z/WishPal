@@ -50,6 +50,8 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
     private var zoomPercent: Int = 100
     private var idleMinutes: Int = 2
     private var isMuted: Bool = true
+    private var lastAppliedMediaSuspended: Bool?
+    private var lastAppliedZoomPercent: Int?
 
     private var observers: [NSObjectProtocol] = []
 
@@ -69,10 +71,16 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
     // MARK: - Host Slot Registration
 
     public func registerContainer(_ view: NSView, for slot: StorePreviewSlot) {
-        slotContainers[slot] = WeakNSViewBox(view)
-        if activeSlot == slot || (slot.isFullscreen == isFullscreen && slot.isMenuBarPopover == targetIsMenuBarPopover) {
-            attachWebViewToActiveSlotIfPossible()
+        let alreadyRegistered = (slotContainers[slot]?.view === view)
+        if !alreadyRegistered {
+            slotContainers[slot] = WeakNSViewBox(view)
         }
+        let isSlotActive = (activeSlot == slot) || (slot.isFullscreen == isFullscreen && slot.isMenuBarPopover == targetIsMenuBarPopover)
+        guard isSlotActive else { return }
+        if let webView, webView.superview === view, webView.frame == view.bounds {
+            return
+        }
+        attachWebViewToActiveSlotIfPossible()
     }
 
     public func unregisterContainer(_ view: NSView, for slot: StorePreviewSlot) {
@@ -89,23 +97,28 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
     public func updateOptions(zoomPercent: Int, idleMinutes: Int, muted: Bool) {
         let clampedZoom = min(150, max(50, zoomPercent))
         let clampedIdle = min(60, max(0, idleMinutes))
+        let zoomChanged = (self.zoomPercent != clampedZoom)
+        let idleChanged = (self.idleMinutes != clampedIdle)
         let muteChanged = (self.isMuted != muted)
+        guard zoomChanged || idleChanged || muteChanged else { return }
 
         self.zoomPercent = clampedZoom
         self.idleMinutes = clampedIdle
         self.isMuted = muted
 
         if let webView {
-            webView.pageZoom = CGFloat(clampedZoom) / 100.0
+            if zoomChanged && lastAppliedZoomPercent != clampedZoom {
+                webView.pageZoom = CGFloat(clampedZoom) / 100.0
+                lastAppliedZoomPercent = clampedZoom
+            }
             if muteChanged {
                 applyMuteState(to: webView, muted: muted)
             }
         }
 
         if clampedIdle == 0 {
-            idleUnloadTask?.cancel()
-            idleUnloadTask = nil
-        } else if webView != nil && (!(isExpanded || isFullscreen) || !windowVisible || !windowActive) {
+            cancelIdleUnloadTimer()
+        } else if idleChanged && webView != nil && (!(isExpanded || isFullscreen) || !windowVisible || !windowActive) {
             restartIdleUnloadTimer()
         }
     }
@@ -129,18 +142,20 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
 
         // 1. Feature disabled -> hard unload immediately
         if !featureEnabled {
-            hardUnload(statusMessage: "")
+            if webView != nil || debounceTask != nil || idleUnloadTask != nil || isLoading || !statusText.isEmpty {
+                hardUnload(statusMessage: "")
+            }
             return
         }
 
-        // 2. Collapsed or window hidden -> hide & suspend media, start idle unload timer
+        // 2. Collapsed or window hidden -> hide & suspend media, start idle unload timer (without resetting an already-armed countdown)
         if !(isExpanded || isFullscreen) || !windowVisible {
             cancelDebounce()
             pendingURLString = nil
             if let webView {
-                webView.isHidden = true
+                if !webView.isHidden { webView.isHidden = true }
                 suspendMedia(in: webView, suspended: true)
-                restartIdleUnloadTimer()
+                startIdleUnloadTimerIfNeeded()
             }
             setStatus(loading: false, text: "")
             return
@@ -150,14 +165,14 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
         activeSlot = StorePreviewSlot(isMenuBarPopover: isMenuBarPopover, isFullscreen: isFullscreen)
         attachWebViewToActiveSlotIfPossible()
 
-        // 4. Window unfocused -> arm idle unload timer; keep already-loaded page visible, don't start new loads
+        // 4. Window unfocused -> arm idle unload timer if not already armed; keep already-loaded page visible, don't start new loads
         if !windowActive {
-            restartIdleUnloadTimer()
+            startIdleUnloadTimerIfNeeded()
             if let webView,
                let loaded = loadedURLString,
                let desired = desiredURLString,
                loaded.caseInsensitiveCompare(desired) == .orderedSame {
-                webView.isHidden = false
+                if webView.isHidden { webView.isHidden = false }
             }
             return
         }
@@ -169,7 +184,7 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
               let parsedURL = validatedHTTPURL(from: desired) else {
             cancelDebounce()
             pendingURLString = nil
-            webView?.isHidden = true
+            if let webView, !webView.isHidden { webView.isHidden = true }
             setStatus(loading: false, text: "No store page URL for this item.")
             return
         }
@@ -178,7 +193,7 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
            let loaded = loadedURLString,
            loaded.caseInsensitiveCompare(parsedURL.absoluteString) == .orderedSame {
             suspendMedia(in: webView, suspended: false)
-            webView.isHidden = false
+            if webView.isHidden { webView.isHidden = false }
             setStatus(loading: false, text: "")
             return
         }
@@ -249,8 +264,11 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
         guard generation == expectedGeneration else { return }
         let view = ensureWebView()
         attachWebViewToActiveSlotIfPossible()
-        view.isHidden = false
-        view.pageZoom = CGFloat(zoomPercent) / 100.0
+        if view.isHidden { view.isHidden = false }
+        if lastAppliedZoomPercent != zoomPercent {
+            view.pageZoom = CGFloat(zoomPercent) / 100.0
+            lastAppliedZoomPercent = zoomPercent
+        }
         suspendMedia(in: view, suspended: false)
         loadedURLString = url.absoluteString
         pendingURLString = nil
@@ -283,6 +301,8 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
         view.allowsBackForwardNavigationGestures = true
         view.isInspectable = false
         view.pageZoom = CGFloat(zoomPercent) / 100.0
+        lastAppliedZoomPercent = zoomPercent
+        lastAppliedMediaSuspended = nil
         view.autoresizingMask = [.width, .height]
         self.webView = view
         return view
@@ -303,6 +323,11 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
         } else if webView.frame != container.bounds {
             webView.frame = container.bounds
         }
+    }
+
+    private func startIdleUnloadTimerIfNeeded() {
+        guard idleUnloadTask == nil else { return }
+        restartIdleUnloadTimer()
     }
 
     private func restartIdleUnloadTimer() {
@@ -341,18 +366,19 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
         cancelIdleUnloadTimer()
         loadedURLString = nil
         pendingURLString = nil
+        lastAppliedMediaSuspended = nil
+        lastAppliedZoomPercent = nil
 
         if let view = webView {
             view.stopLoading()
             view.navigationDelegate = nil
             view.uiDelegate = nil
             view.configuration.userContentController.removeAllUserScripts()
-            view.loadHTMLString("", baseURL: nil)
             view.removeFromSuperview()
         }
         webView = nil
-        canGoBack = false
-        canGoForward = false
+        if canGoBack { canGoBack = false }
+        if canGoForward { canGoForward = false }
         setStatus(loading: false, text: statusMessage)
     }
 
@@ -369,6 +395,13 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
     private func setStatus(loading: Bool, text: String) {
         if isLoading != loading { isLoading = loading }
         if statusText != text { statusText = text }
+    }
+
+    private func updateBackForwardState(for webView: WKWebView) {
+        let nextBack = webView.canGoBack
+        let nextForward = webView.canGoForward
+        if canGoBack != nextBack { canGoBack = nextBack }
+        if canGoForward != nextForward { canGoForward = nextForward }
     }
 
     private func validatedHTTPURL(from raw: String) -> URL? {
@@ -388,6 +421,8 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
     }
 
     private func suspendMedia(in webView: WKWebView, suspended: Bool) {
+        guard lastAppliedMediaSuspended != suspended else { return }
+        lastAppliedMediaSuspended = suspended
         if #available(macOS 12.0, *) {
             webView.setAllMediaPlaybackSuspended(suspended, completionHandler: nil)
             if suspended {
@@ -417,27 +452,68 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
         """
         (function() {
           window.__wishpalMuted = \(muted ? "true" : "false");
+          function muteEl(el) {
+            try { el.muted = !!window.__wishpalMuted; } catch (e) {}
+          }
           function applyMute(root) {
-            if (!root || !root.querySelectorAll) return;
+            if (!root) return;
+            if (root.tagName === 'AUDIO' || root.tagName === 'VIDEO') { muteEl(root); return; }
+            if (!root.querySelectorAll) return;
             var list = root.querySelectorAll('audio, video');
-            for (var i = 0; i < list.length; i++) {
-              try { list[i].muted = !!window.__wishpalMuted; } catch (e) {}
-            }
+            for (var i = 0; i < list.length; i++) muteEl(list[i]);
           }
           document.addEventListener('play', function(ev) {
             if (window.__wishpalMuted && ev && ev.target && (ev.target.tagName === 'AUDIO' || ev.target.tagName === 'VIDEO')) {
-              try { ev.target.muted = true; } catch (e) {}
+              muteEl(ev.target);
             }
           }, true);
-          var obs = new MutationObserver(function() {
-            if (window.__wishpalMuted) applyMute(document);
-          });
-          if (document.documentElement) {
-            obs.observe(document.documentElement, { childList: true, subtree: true });
+          var pendingNodes = [];
+          var timer = null;
+          function flushPending() {
+            timer = null;
+            if (!window.__wishpalMuted) { pendingNodes.length = 0; return; }
+            var batch = pendingNodes.splice(0, pendingNodes.length);
+            for (var i = 0; i < batch.length; i++) applyMute(batch[i]);
           }
-          document.addEventListener('DOMContentLoaded', function() { applyMute(document); });
+          function startObserver() {
+            applyMute(document);
+            var target = document.body || document.documentElement;
+            if (!target) return;
+            var obs = new MutationObserver(function(records) {
+              if (!window.__wishpalMuted) return;
+              for (var i = 0; i < records.length; i++) {
+                var added = records[i].addedNodes;
+                if (!added || added.length === 0) continue;
+                for (var j = 0; j < added.length; j++) {
+                  var n = added[j];
+                  if (n && n.nodeType === 1) pendingNodes.push(n);
+                }
+              }
+              if (pendingNodes.length > 0 && !timer) {
+                timer = setTimeout(flushPending, 250);
+              }
+            });
+            obs.observe(target, { childList: true, subtree: true });
+          }
+          if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+          } else {
+            startObserver();
+          }
         })();
         """
+    }
+
+    private func hasVisibleAppContentWindow() -> Bool {
+        guard let windows = NSApp?.windows else { return false }
+        return windows.contains { window in
+            guard window.isVisible && !window.isMiniaturized else { return false }
+            let className = NSStringFromClass(type(of: window))
+            if className.contains("StatusBar") || className.contains("MenuBar") && window.frame.height <= 48 {
+                return false
+            }
+            return window.frame.width >= 300 && window.frame.height >= 200
+        }
     }
 
     private func installAppLifecycleObservers() {
@@ -446,7 +522,7 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let appActive = NSApp?.isActive ?? false
-                let anyVisible = NSApp?.windows.contains { $0.isVisible && !$0.isMiniaturized } ?? false
+                let anyVisible = self.hasVisibleAppContentWindow()
                 self.syncState(
                     featureEnabled: self.featureEnabled,
                     isExpanded: self.isExpanded,
@@ -462,8 +538,9 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
         observers.append(center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main, using: handleFocusChange))
         observers.append(center.addObserver(forName: NSWindow.didMiniaturizeNotification, object: nil, queue: .main, using: handleFocusChange))
         observers.append(center.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: nil, queue: .main, using: handleFocusChange))
+        observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main, using: handleFocusChange))
         observers.append(center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.dispose()
             }
         })
@@ -478,10 +555,12 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView else { return }
-        webView.pageZoom = CGFloat(zoomPercent) / 100.0
+        if lastAppliedZoomPercent != zoomPercent {
+            webView.pageZoom = CGFloat(zoomPercent) / 100.0
+            lastAppliedZoomPercent = zoomPercent
+        }
         applyMuteState(to: webView, muted: isMuted)
-        canGoBack = webView.canGoBack
-        canGoForward = webView.canGoForward
+        updateBackForwardState(for: webView)
         setStatus(loading: false, text: "")
     }
 
@@ -492,8 +571,7 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
             setStatus(loading: false, text: "")
             return
         }
-        canGoBack = webView.canGoBack
-        canGoForward = webView.canGoForward
+        updateBackForwardState(for: webView)
         setStatus(loading: false, text: "Could not load page (\(error.localizedDescription)). Use Open in Browser instead.")
     }
 
@@ -504,8 +582,7 @@ public final class StorePagePreviewController: NSObject, ObservableObject, WKNav
             setStatus(loading: false, text: "")
             return
         }
-        canGoBack = webView.canGoBack
-        canGoForward = webView.canGoForward
+        updateBackForwardState(for: webView)
         setStatus(loading: false, text: "Could not load page (\(error.localizedDescription)). Use Open in Browser instead.")
     }
 
@@ -541,25 +618,56 @@ private final class WeakNSViewBox {
 public struct StorePreviewHostView: NSViewRepresentable {
     public let slot: StorePreviewSlot
     public let controller: StorePagePreviewController
+    public let cornerRadius: CGFloat
 
-    public init(slot: StorePreviewSlot, controller: StorePagePreviewController) {
+    public init(slot: StorePreviewSlot, controller: StorePagePreviewController, cornerRadius: CGFloat = 0) {
         self.slot = slot
         self.controller = controller
+        self.cornerRadius = cornerRadius
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(slot: slot, controller: controller)
     }
 
     public func makeNSView(context: Context) -> NSView {
         let container = NSView(frame: .zero)
         container.wantsLayer = true
+        if cornerRadius > 0 {
+            container.layer?.cornerRadius = cornerRadius
+            container.layer?.masksToBounds = true
+        }
         controller.registerContainer(container, for: slot)
         return container
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.slot = slot
+        context.coordinator.controller = controller
+        if cornerRadius > 0 {
+            if nsView.layer?.cornerRadius != cornerRadius {
+                nsView.layer?.cornerRadius = cornerRadius
+                nsView.layer?.masksToBounds = true
+            }
+        }
         controller.registerContainer(nsView, for: slot)
     }
 
-    public static func dismantleNSView(_ nsView: NSView, coordinator: ()) {
-        // Detach safely without destroying the shared WKWebView
-        nsView.subviews.forEach { $0.removeFromSuperview() }
+    public static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        if let controller = coordinator.controller {
+            controller.unregisterContainer(nsView, for: coordinator.slot)
+        } else {
+            nsView.subviews.forEach { $0.removeFromSuperview() }
+        }
+    }
+
+    public final class Coordinator {
+        var slot: StorePreviewSlot
+        weak var controller: StorePagePreviewController?
+
+        init(slot: StorePreviewSlot, controller: StorePagePreviewController) {
+            self.slot = slot
+            self.controller = controller
+        }
     }
 }

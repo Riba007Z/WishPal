@@ -238,7 +238,7 @@ public struct SettingsPopoverView: View {
                             get: { Double(viewModel.settings.uiScaleLevel) },
                             set: { val in
                                 let clamped = max(1, min(5, Int(val.rounded())))
-                                viewModel.updateSettings { $0.uiScaleLevel = clamped }
+                                viewModel.updateSettingsDebounced { $0.uiScaleLevel = clamped }
                             }
                         ),
                         in: 1...5,
@@ -262,7 +262,7 @@ public struct SettingsPopoverView: View {
                     Slider(
                         value: Binding(
                             get: { Double(viewModel.settings.chartHeight) },
-                            set: { val in viewModel.updateSettings { $0.chartHeight = Int(val.rounded()) } }
+                            set: { val in viewModel.updateSettingsDebounced { $0.chartHeight = Int(val.rounded()) } }
                         ),
                         in: 160...380,
                         step: 10

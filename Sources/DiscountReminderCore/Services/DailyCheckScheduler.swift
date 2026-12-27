@@ -11,12 +11,12 @@ public final class DailyCheckScheduler: @unchecked Sendable {
     }
 
     public func start(intervalHours: Int) {
-        let clamped = max(1, intervalHours)
+        let clamped = min(168, max(1, intervalHours))
         lock.lock()
         self.intervalHours = clamped
         task?.cancel()
         let action = self.action
-        task = Task {
+        task = Task.detached(priority: .utility) {
             let intervalNanos = UInt64(clamped) * 3600 * 1_000_000_000
             while !Task.isCancelled {
                 do {

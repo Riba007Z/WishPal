@@ -17,9 +17,14 @@ public final class DiscountRepository: @unchecked Sendable {
         try initializeSchema()
     }
 
+    public func performTransaction<T>(_ body: () throws -> T) throws -> T {
+        try db.withTransaction(body)
+    }
+
     private func initializeSchema() throws {
         try db.execute("""
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS tracked_items (
@@ -113,32 +118,61 @@ public final class DiscountRepository: @unchecked Sendable {
             INSERT OR IGNORE INTO app_settings (key, value) VALUES ('historical_low_only', 'false');
             """)
 
-        try ensureColumnExists(table: "tracked_items", column: "category", definition: "TEXT NOT NULL DEFAULT 'All'")
-        try ensureColumnExists(table: "tracked_items", column: "is_favorite", definition: "INTEGER NOT NULL DEFAULT 0")
-        try ensureColumnExists(table: "tracked_items", column: "group_id", definition: "INTEGER NULL")
-        try ensureColumnExists(table: "tracked_items", column: "target_price_cents", definition: "INTEGER NULL")
-        try ensureColumnExists(table: "tracked_items", column: "priority", definition: "INTEGER NOT NULL DEFAULT 0")
-        try ensureColumnExists(table: "tracked_items", column: "notes", definition: "TEXT NULL")
-        try ensureColumnExists(table: "tracked_items", column: "ean", definition: "TEXT NULL")
-        try ensureColumnExists(table: "tracked_items", column: "is_muted", definition: "INTEGER NOT NULL DEFAULT 0")
-        try ensureColumnExists(table: "tracked_items", column: "is_in_stock", definition: "INTEGER NOT NULL DEFAULT 1")
-        try ensureColumnExists(table: "tracked_items", column: "sort_order", definition: "INTEGER NOT NULL DEFAULT 0")
-        try ensureColumnExists(table: "item_groups", column: "exclude_from_total", definition: "INTEGER NOT NULL DEFAULT 0")
-        try ensureColumnExists(table: "item_groups", column: "color_hex", definition: "TEXT NOT NULL DEFAULT '#60A5FA'")
-        try ensureColumnExists(table: "item_groups", column: "sort_order", definition: "INTEGER NOT NULL DEFAULT 0")
+        try ensureColumnsExist(
+            table: "tracked_items",
+            columns: [
+                ("category", "TEXT NOT NULL DEFAULT 'All'"),
+                ("is_favorite", "INTEGER NOT NULL DEFAULT 0"),
+                ("group_id", "INTEGER NULL"),
+                ("target_price_cents", "INTEGER NULL"),
+                ("priority", "INTEGER NOT NULL DEFAULT 0"),
+                ("notes", "TEXT NULL"),
+                ("ean", "TEXT NULL"),
+                ("is_muted", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_in_stock", "INTEGER NOT NULL DEFAULT 1"),
+                ("sort_order", "INTEGER NOT NULL DEFAULT 0")
+            ]
+        )
+        try ensureColumnsExist(
+            table: "item_groups",
+            columns: [
+                ("exclude_from_total", "INTEGER NOT NULL DEFAULT 0"),
+                ("color_hex", "TEXT NOT NULL DEFAULT '#60A5FA'"),
+                ("sort_order", "INTEGER NOT NULL DEFAULT 0")
+            ]
+        )
 
         try db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_tracked_items_shop_ext_lower
+                ON tracked_items(lower(shop_id), lower(external_id));
+            CREATE INDEX IF NOT EXISTS idx_tracked_items_ean
+                ON tracked_items(ean);
+            CREATE INDEX IF NOT EXISTS idx_tracked_items_created
+                ON tracked_items(created_utc DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_tracked_items_group_id
+                ON tracked_items(group_id);
+            CREATE INDEX IF NOT EXISTS idx_notifications_created
+                ON notifications(created_utc DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_notifications_unread
+                ON notifications(is_read);
+            CREATE INDEX IF NOT EXISTS idx_notifications_item_id
+                ON notifications(item_id);
+            CREATE INDEX IF NOT EXISTS idx_item_group_memberships_group_id
+                ON item_group_memberships(group_id);
+            CREATE INDEX IF NOT EXISTS idx_tracked_item_sources_item_id
+                ON tracked_item_sources(item_id, id);
+
             INSERT OR IGNORE INTO item_group_memberships (item_id, group_id)
             SELECT id, group_id FROM tracked_items WHERE group_id IS NOT NULL;
             """)
     }
 
-    private func ensureColumnExists(table: String, column: String, definition: String) throws {
-        let cols = try db.query("PRAGMA table_info(\(table));") { row in
+    private func ensureColumnsExist(table: String, columns: [(name: String, definition: String)]) throws {
+        let existing = Set(try db.query("PRAGMA table_info(\(table));") { row in
             row.text(1).lowercased()
-        }
-        if !cols.contains(column.lowercased()) {
-            try db.execute("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
+        })
+        for col in columns where !existing.contains(col.name.lowercased()) {
+            try db.execute("ALTER TABLE \(table) ADD COLUMN \(col.name) \(col.definition);")
         }
     }
 
@@ -696,6 +730,34 @@ public final class DiscountRepository: @unchecked Sendable {
                 recordedUtc: DateFormatting.date(fromISO8601: row.optionalText(4)) ?? Date()
             )
         }
+    }
+
+    public func getSourcePriceHistoryMap(for sourceIds: [Int64]) throws -> [Int64: [SourcePricePoint]] {
+        guard !sourceIds.isEmpty else { return [:] }
+        let placeholders = Array(repeating: "?", count: sourceIds.count).joined(separator: ",")
+        let params: [SQLiteValue] = sourceIds.map { .integer($0) }
+        let points = try db.query("""
+            SELECT id, source_id, recorded_date, price_cents, recorded_utc
+            FROM source_price_history
+            WHERE source_id IN (\(placeholders))
+            ORDER BY source_id ASC, recorded_date ASC;
+            """, params) { row in
+            SourcePricePoint(
+                id: row.int64(0),
+                sourceId: row.int64(1),
+                recordedDate: row.text(2),
+                priceCents: row.int(3),
+                recordedUtc: DateFormatting.date(fromISO8601: row.optionalText(4)) ?? Date()
+            )
+        }
+        var map: [Int64: [SourcePricePoint]] = [:]
+        for id in sourceIds {
+            map[id] = []
+        }
+        for pt in points {
+            map[pt.sourceId, default: []].append(pt)
+        }
+        return map
     }
 
     // MARK: - Settings

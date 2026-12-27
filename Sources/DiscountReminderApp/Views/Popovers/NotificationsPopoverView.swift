@@ -48,7 +48,7 @@ public struct NotificationsPopoverView: View {
                 .padding(.vertical, 28)
             } else {
                 ScrollView {
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(viewModel.notifications) { note in
                             Button {
                                 viewModel.openNotification(note)
@@ -63,11 +63,11 @@ public struct NotificationsPopoverView: View {
                                         Text(note.itemTitle)
                                             .scaledFont(size: 12, weight: note.isRead ? .medium : .bold)
                                             .lineLimit(1)
-                                            .foregroundStyle(.primary)
+                                            .foregroundStyle(Color.primary)
                                         HStack(spacing: 5) {
                                             Text("\(note.formattedOldPrice) → \(note.formattedNewPrice)")
                                                 .scaledFont(size: 11, design: .rounded)
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(Color.secondary)
                                             if let pct = note.discountPercent, pct > 0 {
                                                 Text("-\(pct)%")
                                                     .scaledFont(size: 10, weight: .bold)

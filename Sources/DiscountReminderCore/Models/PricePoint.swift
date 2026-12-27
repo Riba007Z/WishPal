@@ -31,6 +31,42 @@ public struct PricePoint: Identifiable, Codable, Hashable, Sendable {
 }
 
 public enum DateFormatting {
+    private static let lock = NSLock()
+    private static var cachedDateOnly: [String: Date] = [:]
+    private static var cachedTimeZoneId: String = TimeZone.current.identifier
+
+    private static let dateOnlyFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.calendar = Calendar(identifier: .gregorian)
+        df.timeZone = TimeZone.current
+        df.dateFormat = "yyyy-MM-dd"
+        return df
+    }()
+
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoBasicFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let dotNetFormatters: [DateFormatter] = [
+        "yyyy-MM-dd'T'HH:mm:ss.SSSSSSSXXXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXXXX",
+        "yyyy-MM-dd'T'HH:mm:ssXXXXX"
+    ].map { fmt in
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = fmt
+        return df
+    }
+
     public static func dateOnlyString(from date: Date, calendar: Calendar = .current) -> String {
         let comps = calendar.dateComponents([.year, .month, .day], from: date)
         let y = comps.year ?? 1970
@@ -40,38 +76,47 @@ public enum DateFormatting {
     }
 
     public static func dateOnly(from string: String) -> Date? {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.calendar = Calendar(identifier: .gregorian)
-        df.timeZone = TimeZone.current
-        df.dateFormat = "yyyy-MM-dd"
-        return df.date(from: string)
+        guard !string.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let tz = TimeZone.current
+        if tz.identifier != cachedTimeZoneId {
+            cachedTimeZoneId = tz.identifier
+            dateOnlyFormatter.timeZone = tz
+            cachedDateOnly.removeAll(keepingCapacity: true)
+        }
+        if let hit = cachedDateOnly[string] {
+            return hit
+        }
+        guard let parsed = dateOnlyFormatter.date(from: string) else {
+            return nil
+        }
+        if cachedDateOnly.count >= 4096 {
+            cachedDateOnly.removeAll(keepingCapacity: true)
+        }
+        cachedDateOnly[string] = parsed
+        return parsed
     }
 
     public static func iso8601String(from date: Date) -> String {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: date)
+        lock.lock()
+        defer { lock.unlock() }
+        return isoFractionalFormatter.string(from: date)
     }
 
     public static func date(fromISO8601 string: String?) -> Date? {
         guard let string, !string.isEmpty else { return nil }
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f1.date(from: string) { return d }
+        lock.lock()
+        defer { lock.unlock() }
 
-        let f2 = ISO8601DateFormatter()
-        f2.formatOptions = [.withInternetDateTime]
-        if let d = f2.date(from: string) { return d }
+        if let d = isoFractionalFormatter.date(from: string) { return d }
+        if let d = isoBasicFormatter.date(from: string) { return d }
 
         // Handle .NET DateTimeOffset strings with extra fractional digits
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSSXXXXX"
-        if let d = df.date(from: string) { return d }
-        df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXXXX"
-        if let d = df.date(from: string) { return d }
-        df.dateFormat = "yyyy-MM-dd'T'HH:mm:ssXXXXX"
-        return df.date(from: string)
+        for df in dotNetFormatters {
+            if let d = df.date(from: string) { return d }
+        }
+        return nil
     }
 }

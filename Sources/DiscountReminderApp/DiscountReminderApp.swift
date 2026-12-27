@@ -121,7 +121,7 @@ struct DiscountReminderApp: App {
                     viewModel.deleteSelectedItem()
                 }
                 .keyboardShortcut(.delete, modifiers: .command)
-                .disabled(viewModel.selectedItem == nil)
+                .disabled(viewModel.selectedItemId == nil)
 
                 Button("Undo Last Delete") {
                     viewModel.undoLastDelete()
@@ -168,14 +168,6 @@ struct DiscountReminderApp: App {
     }
 
     private func menuBarLogoImage() -> NSImage? {
-        guard let source = AccentPaletteCatalog.logoImage(for: viewModel.settings.accentPalette) else {
-            return nil
-        }
-        guard let copy = source.copy() as? NSImage else {
-            return source
-        }
-        copy.isTemplate = false
-        copy.size = NSSize(width: 18, height: 18)
-        return copy
+        AccentPaletteCatalog.menuBarLogoImage(for: viewModel.settings.accentPalette)
     }
 }

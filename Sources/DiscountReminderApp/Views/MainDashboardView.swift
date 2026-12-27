@@ -67,16 +67,16 @@ public struct MainDashboardView: View {
                 .environment(\.accentPalette, viewModel.activeAccent)
             }
             .onChange(of: viewModel.isGroupEditorOpen) { _, isOpen in
-                if isMenuBarPopover && isOpen { expandToMainWindow() }
+                if isMenuBarPopover && isOpen && viewModel.isPopoverCurrentlyVisible { expandToMainWindow() }
             }
             .onChange(of: viewModel.isCompareStoresOpen) { _, isOpen in
-                if isMenuBarPopover && isOpen { expandToMainWindow() }
+                if isMenuBarPopover && isOpen && viewModel.isPopoverCurrentlyVisible { expandToMainWindow() }
             }
             .onChange(of: viewModel.isBrowserCaptureOpen) { _, isOpen in
-                if isMenuBarPopover && isOpen { expandToMainWindow() }
+                if isMenuBarPopover && isOpen && viewModel.isPopoverCurrentlyVisible { expandToMainWindow() }
             }
             .onChange(of: viewModel.isComparisonCaptureOpen) { _, isOpen in
-                if isMenuBarPopover && isOpen { expandToMainWindow() }
+                if isMenuBarPopover && isOpen && viewModel.isPopoverCurrentlyVisible { expandToMainWindow() }
             }
     }
 
@@ -87,10 +87,14 @@ public struct MainDashboardView: View {
     }
 
     private var dashboardContent: some View {
-        ZStack {
+        let isFullscreenPreviewActive = viewModel.isStorePagePreviewFullscreen
+            && viewModel.viewLayout.showStorePagePreview
+            && viewModel.selectedItem != nil
+
+        return ZStack {
             VisualEffectBackdrop(
                 material: isMenuBarPopover ? .popover : .windowBackground,
-                appearance: viewModel.nsAppearance
+                theme: viewModel.settings.theme
             )
             .ignoresSafeArea()
             .allowsHitTesting(false)
@@ -103,57 +107,7 @@ public struct MainDashboardView: View {
                         .allowsHitTesting(false)
                 )
 
-            VStack(spacing: 0) {
-                topToolbar
-
-                if let update = viewModel.updateInfo, update.isUpdateAvailable {
-                    updateBanner(update)
-                }
-
-                if viewModel.isAddBarVisible {
-                    addItemBar
-                        .transition(.move(edge: .top).combined(with: .opacity))
-
-                    if viewModel.shouldShowSearchResultsPanel {
-                        SearchResultsPanel(viewModel: viewModel)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                }
-
-                if let duplicateItem = viewModel.duplicateMatchItem {
-                    duplicateMatchBanner(duplicateItem)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
-                if viewModel.isRefreshingAll {
-                    refreshProgressStrip
-                }
-
-                if let message = viewModel.statusMessage {
-                    statusBanner(message, isError: viewModel.statusIsError)
-                }
-
-                Divider()
-                    .overlay(LiquidGlass.adaptiveDivider(for: colorScheme))
-
-                HSplitView {
-                    SidebarView(viewModel: viewModel)
-                        .frame(
-                            minWidth: min(250, 215 * uiScale),
-                            idealWidth: CGFloat(viewModel.settings.sidebarWidth) * uiScale,
-                            maxWidth: min(400, 340 * uiScale)
-                        )
-
-                    ItemDetailView(viewModel: viewModel, isMenuBarPopover: isMenuBarPopover)
-                        .frame(minWidth: min(520, 460 * uiScale), maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-            // Fullscreen Live Store Page Preview overlay (below floating popovers so menus remain accessible)
-            if viewModel.isStorePagePreviewFullscreen,
-               viewModel.viewLayout.showStorePagePreview,
-               let item = viewModel.selectedItem {
+            if isFullscreenPreviewActive, let item = viewModel.selectedItem {
                 FullscreenStorePreviewOverlay(
                     viewModel: viewModel,
                     item: item,
@@ -161,7 +115,50 @@ public struct MainDashboardView: View {
                     isMenuBarPopover: isMenuBarPopover
                 )
                 .zIndex(10)
-                .transition(.opacity)
+            } else {
+                VStack(spacing: 0) {
+                    topToolbar
+
+                    if let update = viewModel.updateInfo, update.isUpdateAvailable {
+                        updateBanner(update)
+                    }
+
+                    if viewModel.isAddBarVisible {
+                        addItemBar
+
+                        if viewModel.shouldShowSearchResultsPanel {
+                            SearchResultsPanel(viewModel: viewModel)
+                        }
+                    }
+
+                    if let duplicateItem = viewModel.duplicateMatchItem {
+                        duplicateMatchBanner(duplicateItem)
+                    }
+
+                    if viewModel.isRefreshingAll {
+                        refreshProgressStrip
+                    }
+
+                    if let message = viewModel.statusMessage {
+                        statusBanner(message, isError: viewModel.statusIsError)
+                    }
+
+                    Divider()
+                        .overlay(LiquidGlass.adaptiveDivider(for: colorScheme))
+
+                    HSplitView {
+                        SidebarView(viewModel: viewModel)
+                            .frame(
+                                minWidth: min(250, 215 * uiScale),
+                                idealWidth: CGFloat(viewModel.settings.sidebarWidth) * uiScale,
+                                maxWidth: min(400, 340 * uiScale)
+                            )
+
+                        ItemDetailView(viewModel: viewModel, isMenuBarPopover: isMenuBarPopover)
+                            .frame(minWidth: min(520, 460 * uiScale), maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
 
             // Floating Liquid Glass Popovers
@@ -183,7 +180,6 @@ public struct MainDashboardView: View {
                     .padding(.trailing, 54)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .zIndex(30)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
             }
 
             if viewModel.isCustomizeViewOpen {
@@ -194,7 +190,6 @@ public struct MainDashboardView: View {
                     .padding(.trailing, 32)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .zIndex(30)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
             }
 
             if viewModel.isSettingsOpen {
@@ -205,7 +200,6 @@ public struct MainDashboardView: View {
                     .padding(.trailing, 12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .zIndex(30)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
             }
 
             if viewModel.isStorePreviewSettingsOpen {
@@ -220,7 +214,6 @@ public struct MainDashboardView: View {
                         alignment: viewModel.storePreviewSettingsAnchoredTop ? .topTrailing : .bottomTrailing
                     )
                     .zIndex(30)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: viewModel.storePreviewSettingsAnchoredTop ? .topTrailing : .bottomTrailing)))
             }
 
             // Undo Delete Banner
@@ -242,17 +235,8 @@ public struct MainDashboardView: View {
                 .padding(.bottom, 16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .zIndex(40)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.isNotificationsOpen)
-        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.isCustomizeViewOpen)
-        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.isSettingsOpen)
-        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.isStorePreviewSettingsOpen)
-        .animation(.easeInOut(duration: 0.16), value: viewModel.isStorePagePreviewFullscreen)
-        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.isUndoBannerVisible)
-        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.shouldShowSearchResultsPanel)
-        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.duplicateMatchItem?.id)
         .onKeyPress(.escape) {
             if isAnySheetOpen {
                 return .ignored
@@ -750,7 +734,17 @@ private struct FullscreenStorePreviewOverlay: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
-                    .glassPopover(cornerRadius: 12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(colorScheme == .dark ? Color(hex: "#1C212E").opacity(0.92) : Color.white.opacity(0.95))
+                            .allowsHitTesting(false)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(LiquidGlass.adaptiveBorder(for: colorScheme), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    )
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.12), radius: 8, y: 4)
                     .allowsHitTesting(false)
                 }
             }

@@ -74,7 +74,7 @@ public struct GroupEditorSheet: View {
                     .padding(.vertical, 20)
             } else {
                 ScrollView {
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(viewModel.groups) { group in
                             HStack(spacing: 10) {
                                 Circle()
@@ -85,7 +85,7 @@ public struct GroupEditorSheet: View {
                                         .scaledFont(size: 12.5, weight: .semibold)
                                     Text("\(viewModel.itemCount(for: group.id)) item(s)\(group.excludeFromTotal ? " · Excluded from total" : "")")
                                         .scaledFont(size: 10.5)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(Color.secondary)
                                 }
                                 Spacer()
                                 Button {

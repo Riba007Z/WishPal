@@ -24,12 +24,13 @@ public struct ItemDetailView: View {
     public var body: some View {
         Group {
             if let item = viewModel.selectedItem {
+                let stats = viewModel.selectedItemStats
                 ScrollView {
                     VStack(spacing: 14) {
-                        headerCard(item)
+                        headerCard(item, stats: stats)
 
                         if viewModel.viewLayout.showPriceStatsStrip {
-                            priceStatsStrip
+                            priceStatsStrip(stats: stats)
                         }
 
                         if viewModel.viewLayout.showTargetAlertBar {
@@ -64,15 +65,21 @@ public struct ItemDetailView: View {
                 .onAppear { syncDrafts(for: item) }
                 .onChange(of: item.id) { _, _ in syncDrafts(for: item) }
                 .onChange(of: item.targetPriceCents) { _, newValue in
-                    drafts.targetDraft = newValue.map { String(format: "%.2f", Double($0) / 100.0) } ?? ""
+                    let formatted = newValue.map { String(format: "%.2f", Double($0) / 100.0) } ?? ""
+                    if drafts.targetDraft != formatted {
+                        drafts.targetDraft = formatted
+                    }
                 }
                 .onChange(of: item.title) { _, newTitle in
-                    if !drafts.isEditingTitle {
+                    if !drafts.isEditingTitle && drafts.titleDraft != newTitle {
                         drafts.titleDraft = newTitle
                     }
                 }
                 .onChange(of: item.notes) { _, newNotes in
-                    drafts.notesDraft = newNotes ?? ""
+                    let next = newNotes ?? ""
+                    if drafts.notesDraft != next {
+                        drafts.notesDraft = next
+                    }
                 }
             } else {
                 emptyState
@@ -81,10 +88,26 @@ public struct ItemDetailView: View {
     }
 
     private func syncDrafts(for item: TrackedItem) {
-        drafts.isEditingTitle = false
-        drafts.titleDraft = item.title
-        drafts.targetDraft = item.targetPriceCents.map { String(format: "%.2f", Double($0) / 100.0) } ?? ""
-        drafts.notesDraft = item.notes ?? ""
+        if drafts.isEditingTitle { drafts.isEditingTitle = false }
+        if drafts.titleDraft != item.title { drafts.titleDraft = item.title }
+        let formattedTarget = item.targetPriceCents.map { String(format: "%.2f", Double($0) / 100.0) } ?? ""
+        if drafts.targetDraft != formattedTarget { drafts.targetDraft = formattedTarget }
+        let nextNotes = item.notes ?? ""
+        if drafts.notesDraft != nextNotes { drafts.notesDraft = nextNotes }
+    }
+
+    /// Static relative time label so SwiftUI doesn't register a 1Hz live countdown timer per visible item.
+    private static func relativeCheckedLabel(for date: Date) -> String {
+        let seconds = max(0, Int(Date().timeIntervalSince(date)))
+        if seconds < 60 { return "Checked just now" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "Checked \(minutes)m ago" }
+        let hours = minutes / 60
+        if hours < 24 { return "Checked \(hours)h ago" }
+        let days = hours / 24
+        if days < 30 { return "Checked \(days)d ago" }
+        let months = days / 30
+        return "Checked \(months)mo ago"
     }
 
     // MARK: - Empty State
@@ -169,18 +192,17 @@ public struct ItemDetailView: View {
 
     // MARK: - Product Header Card
 
-    private func headerCard(_ item: TrackedItem) -> some View {
+    private func headerCard(_ item: TrackedItem, stats: PriceStatsSummary) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 14) {
-                AsyncImage(url: item.imageUrl.flatMap(URL.init(string:))) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFit()
-                    default:
-                        Image(systemName: item.category.sfSymbol)
-                            .scaledFont(size: 30)
-                            .foregroundStyle(.secondary)
-                    }
+                CachedProductImage(
+                    urlString: item.imageUrl,
+                    maxPixelSize: 192,
+                    contentMode: .fit
+                ) {
+                    Image(systemName: item.category.sfSymbol)
+                        .scaledFont(size: 30)
+                        .foregroundStyle(Color.secondary)
                 }
                 .frame(width: 96, height: 96)
                 .background(Color.primary.opacity(0.06))
@@ -229,7 +251,7 @@ public struct ItemDetailView: View {
                         Label(item.shopId, systemImage: "storefront")
                         if let checked = item.lastCheckedUtc {
                             Text("·")
-                            Text("Checked \(checked, style: .relative) ago")
+                            Text(Self.relativeCheckedLabel(for: checked))
                         }
                         if let ean = item.ean, !ean.isEmpty {
                             Text("·")
@@ -304,7 +326,7 @@ public struct ItemDetailView: View {
                             Text(item.formattedOriginalPrice)
                                 .strikethrough()
                                 .scaledFont(size: 14, design: .rounded)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.secondary)
                         }
 
                         if let pct = item.discountPercent, pct > 0 {
@@ -313,7 +335,7 @@ public struct ItemDetailView: View {
 
                         if item.isTargetHit {
                             badge("Target Hit", symbol: "target", color: LiquidGlass.appleGreen)
-                        } else if viewModel.isSelectedItemTrueHistoricalLow {
+                        } else if stats.verdict == .bestPriceEver {
                             badge("Historical Low", symbol: "star.fill", color: LiquidGlass.appleAmber)
                         }
 
@@ -343,17 +365,18 @@ public struct ItemDetailView: View {
                 Divider().overlay(Color.primary.opacity(0.08))
                 HStack(spacing: 12) {
                     if viewModel.viewLayout.showPriorityPicker {
+                        let priorityColor = Color(hex: item.priorityColorHex)
                         HStack(spacing: 2) {
                             Text("Priority")
                                 .scaledFont(size: 11, weight: .medium)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.secondary)
                                 .padding(.trailing, 3)
                             ForEach(1...5, id: \.self) { level in
                                 Button {
                                     viewModel.updatePriority(item, priority: level)
                                 } label: {
                                     RoundedRectangle(cornerRadius: 2)
-                                        .fill(level <= item.priority ? Color(hex: item.priorityColorHex) : Color.primary.opacity(0.16))
+                                        .fill(level <= item.priority ? priorityColor : Color.primary.opacity(0.16))
                                         .frame(width: 8, height: CGFloat(8 + level * 2))
                                         .frame(width: 14, height: 22, alignment: .bottom)
                                         .contentShape(Rectangle())
@@ -365,16 +388,18 @@ public struct ItemDetailView: View {
                     }
 
                     if !viewModel.groups.isEmpty {
+                        let memberSet = viewModel.groupMemberships[item.id]
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 5) {
                                 ForEach(viewModel.groups) { group in
-                                    let isMember = viewModel.groupMemberships[item.id]?.contains(group.id) == true
+                                    let isMember = memberSet?.contains(group.id) == true
+                                    let groupColor = Color(hex: group.colorHex)
                                     Button {
                                         viewModel.toggleGroupMembership(itemId: item.id, groupId: group.id)
                                     } label: {
                                         HStack(spacing: 4) {
                                             Circle()
-                                                .fill(Color(hex: group.colorHex))
+                                                .fill(groupColor)
                                                 .frame(width: 6, height: 6)
                                             Text(group.name)
                                                 .scaledFont(size: 10.5, weight: isMember ? .semibold : .regular)
@@ -382,10 +407,10 @@ public struct ItemDetailView: View {
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 3)
                                         .background(
-                                            Capsule().fill(isMember ? Color(hex: group.colorHex).opacity(0.28) : Color.primary.opacity(0.07))
+                                            Capsule().fill(isMember ? groupColor.opacity(0.28) : Color.primary.opacity(0.07))
                                         )
                                         .overlay(
-                                            Capsule().strokeBorder(isMember ? Color(hex: group.colorHex) : Color.primary.opacity(0.12), lineWidth: 0.75)
+                                            Capsule().strokeBorder(isMember ? groupColor : Color.primary.opacity(0.12), lineWidth: 0.75)
                                                 .allowsHitTesting(false)
                                         )
                                         .contentShape(Capsule())
@@ -512,9 +537,8 @@ public struct ItemDetailView: View {
 
     // MARK: - Price Stats Strip
 
-    private var priceStatsStrip: some View {
-        let stats = viewModel.selectedItemStats
-        return HStack(spacing: 10) {
+    private func priceStatsStrip(stats: PriceStatsSummary) -> some View {
+        HStack(spacing: 10) {
             statTile("LOWEST", stats.formattedLow, color: LiquidGlass.appleGreen)
             statTile("AVERAGE", stats.formattedAvg, color: accent.primary)
             statTile("HIGHEST", stats.formattedHigh, color: LiquidGlass.appleAmber)
@@ -525,7 +549,7 @@ public struct ItemDetailView: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(label)
                 .scaledFont(size: 9.5, weight: .semibold)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.secondary)
             Text(value)
                 .scaledFont(size: 14, weight: .bold, design: .rounded)
                 .foregroundStyle(color)
@@ -627,7 +651,7 @@ public struct ItemDetailView: View {
                         return (point: pt, deltaCents: delta)
                     }.reversed()
 
-                    VStack(spacing: 4) {
+                    LazyVStack(spacing: 4) {
                         HStack(spacing: 12) {
                             Text("DATE")
                                 .frame(alignment: .leading)
@@ -715,7 +739,7 @@ public struct ItemDetailView: View {
             if viewModel.selectedSources.isEmpty {
                 Text("Add competing stores to overlay their prices on the history graph.")
                     .scaledFont(size: 11.5)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary)
             } else {
                 ForEach(viewModel.selectedSources) { src in
                     HStack(spacing: 8) {
@@ -742,7 +766,7 @@ public struct ItemDetailView: View {
                         } label: {
                             Image(systemName: "xmark")
                                 .scaledFont(size: 10.5)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.secondary)
                                 .padding(4)
                                 .contentShape(Rectangle())
                         }
@@ -791,7 +815,8 @@ private final class StorePreviewResizeState: ObservableObject {
     @Published var liveHeight: CGFloat? = nil
     var startHeight: CGFloat = 420
     var startWindowFrame: NSRect? = nil
-    var pushedResizeCursor: Bool = false
+    var isResizeCursorActive: Bool = false
+    var lastWindowResizeTime: CFAbsoluteTime = 0
 }
 
 private struct StorePagePreviewSectionView: View {
@@ -905,11 +930,15 @@ private struct StorePagePreviewSectionView: View {
                         ZStack {
                             StorePreviewHostView(
                                 slot: StorePreviewSlot(isMenuBarPopover: isMenuBarPopover, isFullscreen: false),
-                                controller: controller
+                                controller: controller,
+                                cornerRadius: 8
                             )
                             .frame(width: targetWidth, height: displayedHeight)
-                            .background(colorScheme == .dark ? Color.black.opacity(0.28) : Color.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(colorScheme == .dark ? Color.black.opacity(0.28) : Color.white)
+                                    .allowsHitTesting(false)
+                            )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
@@ -932,7 +961,17 @@ private struct StorePagePreviewSectionView: View {
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
-                                .glassPopover(cornerRadius: 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(colorScheme == .dark ? Color(hex: "#1C212E").opacity(0.92) : Color.white.opacity(0.95))
+                                        .allowsHitTesting(false)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(LiquidGlass.adaptiveBorder(for: colorScheme), lineWidth: 0.75)
+                                        .allowsHitTesting(false)
+                                )
+                                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 6, y: 3)
                                 .allowsHitTesting(false)
                             }
                         }
@@ -958,11 +997,12 @@ private struct StorePagePreviewSectionView: View {
         .onAppear {
             viewModel.syncStorePagePreview(isMenuBarPopoverOverride: isMenuBarPopover)
         }
-        .onDisappear {
-            if resizeState.pushedResizeCursor {
-                NSCursor.pop()
-                resizeState.pushedResizeCursor = false
-            }
+    }
+
+    private func resetResizeCursorIfNeeded() {
+        if resizeState.isResizeCursorActive {
+            NSCursor.arrow.set()
+            resizeState.isResizeCursorActive = false
         }
     }
 
@@ -987,18 +1027,20 @@ private struct StorePagePreviewSectionView: View {
         .frame(height: 14)
         .contentShape(Rectangle())
         .onHover { hovering in
-            resizeState.isHoveringGrip = hovering
+            if resizeState.isHoveringGrip != hovering {
+                resizeState.isHoveringGrip = hovering
+            }
             if hovering {
-                if !resizeState.pushedResizeCursor {
-                    NSCursor.resizeUpDown.push()
-                    resizeState.pushedResizeCursor = true
+                if !resizeState.isResizeCursorActive {
+                    NSCursor.resizeUpDown.set()
+                    resizeState.isResizeCursorActive = true
                 }
             } else if !resizeState.isDraggingGrip {
-                if resizeState.pushedResizeCursor {
-                    NSCursor.pop()
-                    resizeState.pushedResizeCursor = false
-                }
+                resetResizeCursorIfNeeded()
             }
+        }
+        .onDisappear {
+            resetResizeCursorIfNeeded()
         }
         .onTapGesture(count: 2) {
             viewModel.resetStorePagePreviewHeight()
@@ -1010,21 +1052,32 @@ private struct StorePagePreviewSectionView: View {
                         resizeState.isDraggingGrip = true
                         resizeState.startHeight = CGFloat(viewModel.settings.storePagePreviewHeight)
                         resizeState.startWindowFrame = viewModel.resolveMainWindow()?.frame
+                        resizeState.lastWindowResizeTime = 0
                     }
-                    // Dragging upward (negative y translation) grows the preview height
+                    // Dragging upward (negative y translation) grows the preview height.
+                    // Keep height mutation local to resizeState during drag so only this section re-renders.
                     let delta = -value.translation.height
                     let proposed = min(maxAllowedPreviewHeight, max(220, resizeState.startHeight + delta))
-                    resizeState.liveHeight = proposed
-                    viewModel.setStorePagePreviewHeight(Int(proposed.rounded()), persist: false)
+                    if let current = resizeState.liveHeight {
+                        if abs(current - proposed) >= 1 {
+                            resizeState.liveHeight = proposed
+                        }
+                    } else {
+                        resizeState.liveHeight = proposed
+                    }
                     if !isMenuBarPopover, let startFrame = resizeState.startWindowFrame {
                         let growth = proposed - resizeState.startHeight
                         if growth > 0 {
-                            _ = viewModel.growMainWindowForPreviewResize(
-                                startWindowFrame: startFrame,
-                                previewGrowth: growth,
-                                newPreviewHeight: proposed,
-                                persistWindowSize: false
-                            )
+                            let now = CFAbsoluteTimeGetCurrent()
+                            if now - resizeState.lastWindowResizeTime >= 0.032 {
+                                resizeState.lastWindowResizeTime = now
+                                _ = viewModel.growMainWindowForPreviewResize(
+                                    startWindowFrame: startFrame,
+                                    previewGrowth: growth,
+                                    newPreviewHeight: proposed,
+                                    persistWindowSize: false
+                                )
+                            }
                         }
                     }
                 }
@@ -1044,9 +1097,8 @@ private struct StorePagePreviewSectionView: View {
                             persistWindowSize: true
                         )
                     }
-                    if !resizeState.isHoveringGrip && resizeState.pushedResizeCursor {
-                        NSCursor.pop()
-                        resizeState.pushedResizeCursor = false
+                    if !resizeState.isHoveringGrip {
+                        resetResizeCursorIfNeeded()
                     }
                 }
         )

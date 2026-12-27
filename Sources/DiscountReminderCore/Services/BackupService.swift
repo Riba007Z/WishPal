@@ -167,137 +167,139 @@ public enum BackupService {
         var updatedExisting = 0
         var importedGroups = 0
 
-        if let groupDetails = doc.groupDetails, !groupDetails.isEmpty {
-            let sortedDetails = groupDetails.sorted { ($0.sortOrder ?? 0) < ($1.sortOrder ?? 0) }
-            var orderedGroupIds: [Int64] = []
-            for gd in sortedDetails {
-                let trimmed = gd.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                let gid: Int64
-                if let existingId = existingGroups[trimmed.lowercased()] {
-                    gid = existingId
+        try repo.performTransaction {
+            if let groupDetails = doc.groupDetails, !groupDetails.isEmpty {
+                let sortedDetails = groupDetails.sorted { ($0.sortOrder ?? 0) < ($1.sortOrder ?? 0) }
+                var orderedGroupIds: [Int64] = []
+                for gd in sortedDetails {
+                    let trimmed = gd.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    let gid: Int64
+                    if let existingId = existingGroups[trimmed.lowercased()] {
+                        gid = existingId
+                    } else {
+                        let created = try repo.createGroup(name: trimmed)
+                        gid = created.id
+                        existingGroups[created.name.lowercased()] = gid
+                        importedGroups += 1
+                    }
+                    if let hex = gd.colorHex?.trimmingCharacters(in: .whitespacesAndNewlines), !hex.isEmpty {
+                        try repo.setGroupColor(id: gid, colorHex: hex)
+                    }
+                    try repo.setGroupExcludeFromTotal(id: gid, excludeFromTotal: gd.excludeFromTotal ?? false)
+                    orderedGroupIds.append(gid)
+                }
+                if !orderedGroupIds.isEmpty {
+                    try repo.saveGroupsOrder(orderedGroupIds)
+                }
+            }
+
+            for name in doc.groups {
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, existingGroups[trimmed.lowercased()] == nil else { continue }
+                let created = try repo.createGroup(name: trimmed)
+                existingGroups[created.name.lowercased()] = created.id
+                importedGroups += 1
+            }
+
+            var importedItemOrder: [(itemId: Int64, sortOrder: Int, index: Int)] = []
+            var itemIndex = 0
+
+            for bi in doc.items {
+                guard !bi.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !bi.shopId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !bi.externalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    continue
+                }
+
+                let existing = try repo.getItemByExternalId(shopId: bi.shopId, externalId: bi.externalId)
+                let itemId: Int64
+                if let existing {
+                    itemId = existing.id
+                    if let target = bi.targetPriceCents, target > 0, existing.targetPriceCents == nil {
+                        try repo.setItemTargetPrice(id: itemId, targetPriceCents: target)
+                    }
+                    updatedExisting += 1
                 } else {
-                    let created = try repo.createGroup(name: trimmed)
-                    gid = created.id
-                    existingGroups[created.name.lowercased()] = gid
-                    importedGroups += 1
+                    let item = TrackedItem(
+                        shopId: bi.shopId,
+                        externalId: bi.externalId,
+                        url: bi.url,
+                        title: bi.title.isEmpty ? bi.url : bi.title,
+                        imageUrl: bi.imageUrl,
+                        currency: bi.currency.isEmpty ? "EUR" : bi.currency,
+                        currentPriceCents: bi.currentPriceCents,
+                        originalPriceCents: bi.originalPriceCents,
+                        discountPercent: bi.discountPercent,
+                        lowestPriceCents: bi.lowestPriceCents ?? bi.currentPriceCents,
+                        lastCheckedUtc: now,
+                        createdUtc: now,
+                        category: ProductCategory.parse(bi.category),
+                        isFavorite: bi.isFavorite,
+                        targetPriceCents: bi.targetPriceCents,
+                        priority: bi.priority ?? 0,
+                        notes: bi.notes,
+                        sortOrder: bi.sortOrder ?? 0
+                    )
+                    itemId = try repo.insertItem(item)
+                    importedItems += 1
                 }
-                if let hex = gd.colorHex?.trimmingCharacters(in: .whitespacesAndNewlines), !hex.isEmpty {
-                    try repo.setGroupColor(id: gid, colorHex: hex)
+
+                importedItemOrder.append((itemId: itemId, sortOrder: bi.sortOrder ?? 0, index: itemIndex))
+                itemIndex += 1
+
+                for gName in bi.groups {
+                    let trimmed = gName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    let gid: Int64
+                    if let existingId = existingGroups[trimmed.lowercased()] {
+                        gid = existingId
+                    } else {
+                        let created = try repo.createGroup(name: trimmed)
+                        gid = created.id
+                        existingGroups[created.name.lowercased()] = gid
+                        importedGroups += 1
+                    }
+                    try repo.setItemGroupMembership(itemId: itemId, groupId: gid, isMember: true)
                 }
-                try repo.setGroupExcludeFromTotal(id: gid, excludeFromTotal: gd.excludeFromTotal ?? false)
-                orderedGroupIds.append(gid)
-            }
-            if !orderedGroupIds.isEmpty {
-                try repo.saveGroupsOrder(orderedGroupIds)
-            }
-        }
 
-        for name in doc.groups {
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, existingGroups[trimmed.lowercased()] == nil else { continue }
-            let created = try repo.createGroup(name: trimmed)
-            existingGroups[created.name.lowercased()] = created.id
-            importedGroups += 1
-        }
-
-        var importedItemOrder: [(itemId: Int64, sortOrder: Int, index: Int)] = []
-        var itemIndex = 0
-
-        for bi in doc.items {
-            guard !bi.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !bi.shopId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !bi.externalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                continue
-            }
-
-            let existing = try repo.getItemByExternalId(shopId: bi.shopId, externalId: bi.externalId)
-            let itemId: Int64
-            if let existing {
-                itemId = existing.id
-                if let target = bi.targetPriceCents, target > 0, existing.targetPriceCents == nil {
-                    try repo.setItemTargetPrice(id: itemId, targetPriceCents: target)
-                }
-                updatedExisting += 1
-            } else {
-                let item = TrackedItem(
-                    shopId: bi.shopId,
-                    externalId: bi.externalId,
-                    url: bi.url,
-                    title: bi.title.isEmpty ? bi.url : bi.title,
-                    imageUrl: bi.imageUrl,
-                    currency: bi.currency.isEmpty ? "EUR" : bi.currency,
-                    currentPriceCents: bi.currentPriceCents,
-                    originalPriceCents: bi.originalPriceCents,
-                    discountPercent: bi.discountPercent,
-                    lowestPriceCents: bi.lowestPriceCents ?? bi.currentPriceCents,
-                    lastCheckedUtc: now,
-                    createdUtc: now,
-                    category: ProductCategory.parse(bi.category),
-                    isFavorite: bi.isFavorite,
-                    targetPriceCents: bi.targetPriceCents,
-                    priority: bi.priority ?? 0,
-                    notes: bi.notes,
-                    sortOrder: bi.sortOrder ?? 0
-                )
-                itemId = try repo.insertItem(item)
-                importedItems += 1
-            }
-
-            importedItemOrder.append((itemId: itemId, sortOrder: bi.sortOrder ?? 0, index: itemIndex))
-            itemIndex += 1
-
-            for gName in bi.groups {
-                let trimmed = gName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                let gid: Int64
-                if let existingId = existingGroups[trimmed.lowercased()] {
-                    gid = existingId
-                } else {
-                    let created = try repo.createGroup(name: trimmed)
-                    gid = created.id
-                    existingGroups[created.name.lowercased()] = gid
-                    importedGroups += 1
-                }
-                try repo.setItemGroupMembership(itemId: itemId, groupId: gid, isMember: true)
-            }
-
-            for h in bi.history where h.priceCents > 0 {
-                try repo.upsertDailyPrice(
-                    itemId: itemId,
-                    recordedDate: h.date,
-                    priceCents: h.priceCents,
-                    originalPriceCents: h.originalPriceCents,
-                    recordedUtc: now
-                )
-            }
-
-            for src in bi.extraSources where !src.url.isEmpty {
-                let savedSrc = try repo.addOrUpdateItemSource(
-                    itemId: itemId,
-                    sourceName: src.sourceName.isEmpty ? src.url : src.sourceName,
-                    url: src.url,
-                    colorHex: src.colorHex.isEmpty ? "#0A84FF" : src.colorHex,
-                    currency: src.currency.isEmpty ? "EUR" : src.currency,
-                    currentPriceCents: src.currentPriceCents,
-                    checkedUtc: now
-                )
-                for sh in src.history where sh.priceCents > 0 {
-                    try repo.upsertSourceDailyPrice(
-                        sourceId: savedSrc.id,
-                        recordedDate: sh.date,
-                        priceCents: sh.priceCents,
+                for h in bi.history where h.priceCents > 0 {
+                    try repo.upsertDailyPrice(
+                        itemId: itemId,
+                        recordedDate: h.date,
+                        priceCents: h.priceCents,
+                        originalPriceCents: h.originalPriceCents,
                         recordedUtc: now
                     )
                 }
-            }
-        }
 
-        if importedItemOrder.contains(where: { $0.sortOrder != 0 }) {
-            let orderedIds = importedItemOrder
-                .sorted { $0.sortOrder != $1.sortOrder ? $0.sortOrder < $1.sortOrder : $0.index < $1.index }
-                .map(\.itemId)
-            try repo.saveItemsOrder(orderedIds)
+                for src in bi.extraSources where !src.url.isEmpty {
+                    let savedSrc = try repo.addOrUpdateItemSource(
+                        itemId: itemId,
+                        sourceName: src.sourceName.isEmpty ? src.url : src.sourceName,
+                        url: src.url,
+                        colorHex: src.colorHex.isEmpty ? "#0A84FF" : src.colorHex,
+                        currency: src.currency.isEmpty ? "EUR" : src.currency,
+                        currentPriceCents: src.currentPriceCents,
+                        checkedUtc: now
+                    )
+                    for sh in src.history where sh.priceCents > 0 {
+                        try repo.upsertSourceDailyPrice(
+                            sourceId: savedSrc.id,
+                            recordedDate: sh.date,
+                            priceCents: sh.priceCents,
+                            recordedUtc: now
+                        )
+                    }
+                }
+            }
+
+            if importedItemOrder.contains(where: { $0.sortOrder != 0 }) {
+                let orderedIds = importedItemOrder
+                    .sorted { $0.sortOrder != $1.sortOrder ? $0.sortOrder < $1.sortOrder : $0.index < $1.index }
+                    .map(\.itemId)
+                try repo.saveItemsOrder(orderedIds)
+            }
         }
 
         return BackupImportResult(importedItems: importedItems, updatedExisting: updatedExisting, importedGroups: importedGroups)

@@ -86,6 +86,7 @@ public final class SQLiteRow {
 public final class SQLiteDatabase: @unchecked Sendable {
     private var db: OpaquePointer?
     private let lock = NSRecursiveLock()
+    private var transactionDepth: Int = 0
     public let path: String
 
     public init(path: String) throws {
@@ -158,6 +159,12 @@ public final class SQLiteDatabase: @unchecked Sendable {
         defer { lock.unlock() }
         guard let db else { throw SQLiteError.executeFailed("Database closed") }
 
+        if transactionDepth > 0 {
+            transactionDepth += 1
+            defer { transactionDepth -= 1 }
+            return try body()
+        }
+
         var errMsg: UnsafeMutablePointer<CChar>?
         let beginRc = sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, &errMsg)
         if beginRc != SQLITE_OK {
@@ -166,8 +173,10 @@ public final class SQLiteDatabase: @unchecked Sendable {
             throw SQLiteError.executeFailed(msg)
         }
 
+        transactionDepth = 1
         do {
             let result = try body()
+            transactionDepth = 0
             var commitErr: UnsafeMutablePointer<CChar>?
             let commitRc = sqlite3_exec(db, "COMMIT;", nil, nil, &commitErr)
             if commitRc != SQLITE_OK {
@@ -178,6 +187,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
             }
             return result
         } catch {
+            transactionDepth = 0
             _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
             throw error
         }

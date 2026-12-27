@@ -283,4 +283,113 @@ final class DiscountRepositoryTests: XCTestCase {
         XCTAssertEqual(WishlistSortOption.parse("Custom"), .custom)
         XCTAssertEqual(WishlistSortOption.custom.displayName, "Custom Order")
     }
+
+    func testReentrantPerformTransactionAndRollback() throws {
+        let repo = try DiscountRepository(databasePath: ":memory:")
+        let (idA, idB): (Int64, Int64) = try repo.performTransaction {
+            let a = try repo.insertItem(TrackedItem(
+                shopId: "amazon.de",
+                externalId: "TX1",
+                url: "https://www.amazon.de/dp/TX1",
+                title: "Nested A",
+                currentPriceCents: 1000
+            ))
+            let b = try repo.insertItem(TrackedItem(
+                shopId: "amazon.de",
+                externalId: "TX2",
+                url: "https://www.amazon.de/dp/TX2",
+                title: "Nested B",
+                currentPriceCents: 2000
+            ))
+            // saveItemsOrder opens an inner withTransaction; must work re-entrantly without SQLite error
+            try repo.saveItemsOrder([b, a])
+            return (a, b)
+        }
+
+        let items = try repo.getAllItems()
+        XCTAssertEqual(items.count, 2)
+        let byId = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        XCTAssertEqual(byId[idB]?.sortOrder, 0)
+        XCTAssertEqual(byId[idA]?.sortOrder, 1)
+
+        struct SimulatedFailure: Error {}
+        XCTAssertThrowsError(try repo.performTransaction {
+            _ = try repo.insertItem(TrackedItem(
+                shopId: "amazon.de",
+                externalId: "TX3",
+                url: "https://www.amazon.de/dp/TX3",
+                title: "Should Roll Back",
+                currentPriceCents: 3000
+            ))
+            throw SimulatedFailure()
+        })
+
+        // Rolled back item must not persist
+        XCTAssertEqual(try repo.getAllItems().count, 2)
+    }
+
+    func testBatchGetSourcePriceHistoryMap() throws {
+        let repo = try DiscountRepository(databasePath: ":memory:")
+        let itemId = try repo.insertItem(TrackedItem(
+            shopId: "amazon.de",
+            externalId: "SRC1",
+            url: "https://www.amazon.de/dp/SRC1",
+            title: "Headphones",
+            currentPriceCents: 19900
+        ))
+        let now = Date()
+        let s1 = try repo.addOrUpdateItemSource(
+            itemId: itemId,
+            sourceName: "Store A",
+            url: "https://store-a.example/p/1",
+            colorHex: "#0A84FF",
+            currency: "EUR",
+            currentPriceCents: 18900,
+            checkedUtc: now
+        )
+        let s2 = try repo.addOrUpdateItemSource(
+            itemId: itemId,
+            sourceName: "Store B",
+            url: "https://store-b.example/p/1",
+            colorHex: "#30D158",
+            currency: "EUR",
+            currentPriceCents: 20500,
+            checkedUtc: now
+        )
+        let s3 = try repo.addOrUpdateItemSource(
+            itemId: itemId,
+            sourceName: "Store Empty",
+            url: "https://store-c.example/p/1",
+            colorHex: "#FF9F0A",
+            currency: "EUR",
+            currentPriceCents: nil,
+            checkedUtc: now
+        )
+
+        try repo.upsertSourceDailyPrice(sourceId: s1.id, recordedDate: "2026-12-01", priceCents: 19500, recordedUtc: now)
+        try repo.upsertSourceDailyPrice(sourceId: s1.id, recordedDate: "2026-12-02", priceCents: 18900, recordedUtc: now)
+        try repo.upsertSourceDailyPrice(sourceId: s2.id, recordedDate: "2026-12-02", priceCents: 20500, recordedUtc: now)
+
+        let batchMap = try repo.getSourcePriceHistoryMap(for: [s1.id, s2.id, s3.id])
+        XCTAssertEqual(batchMap[s1.id]?.map(\.priceCents), [19500, 18900])
+        XCTAssertEqual(batchMap[s2.id]?.map(\.priceCents), [20500])
+        XCTAssertEqual(batchMap[s3.id]?.isEmpty, true)
+        XCTAssertEqual(try repo.getSourcePriceHistoryMap(for: []).isEmpty, true)
+    }
+
+    func testCachedDateAndCurrencyFormattersAccuracy() {
+        let d1 = DateFormatting.dateOnly(from: "2026-12-27")
+        let d2 = DateFormatting.dateOnly(from: "2026-12-27")
+        XCTAssertNotNil(d1)
+        XCTAssertEqual(d1, d2)
+        XCTAssertNil(DateFormatting.dateOnly(from: ""))
+        XCTAssertNil(DateFormatting.dateOnly(from: "not-a-date"))
+
+        XCTAssertEqual(CurrencyFormatter.formatCents(nil, currency: "EUR"), "—")
+        XCTAssertTrue(CurrencyFormatter.formatCents(12345, currency: "USD").contains("123.45"))
+        XCTAssertTrue(CurrencyFormatter.formatCents(12345, currency: "GBP").contains("123.45"))
+        XCTAssertTrue(CurrencyFormatter.formatCents(12345, currency: "EUR").contains("123,45"))
+        XCTAssertTrue(CurrencyFormatter.formatCents(12345, currency: "JPY").hasPrefix("¥"))
+        XCTAssertEqual(CurrencyFormatter.formatCents(12345, currency: "CAD"), "CA$123.45")
+    }
 }

@@ -26,32 +26,79 @@ private final class WeakDashboardBox: @unchecked Sendable {
     init(_ value: DashboardViewModel) { self.value = value }
 }
 
+private final class RefreshProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastPublished: CFAbsoluteTime = 0
+
+    func shouldPublish(completed: Int, total: Int) -> Bool {
+        if completed >= total || completed <= 1 {
+            lock.withLock { lastPublished = CFAbsoluteTimeGetCurrent() }
+            return true
+        }
+        return lock.withLock {
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastPublished >= 0.08 {
+                lastPublished = now
+                return true
+            }
+            return false
+        }
+    }
+}
+
 @MainActor
 public final class DashboardViewModel: ObservableObject {
     public static let appVersion = "0.9.1"
-    public static var currentVersionTag: String {
+    public static let currentVersionTag: String = {
         if let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
             return raw
         }
         return appVersion
-    }
-    public static var appBuildNumber: Int {
+    }()
+    public static let appBuildNumber: Int = {
         Int((Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "") ?? 0
-    }
-    public static var appVersionDisplay: String {
+    }()
+    public static let appVersionDisplay: String = {
         let ver = currentVersionTag
         let build = appBuildNumber
         return build > 1 ? "v\(ver) (build \(build))" : "v\(ver)"
+    }()
+
+    private final class DerivedCache {
+        var filteredItemsEpoch: UInt64 = .max
+        var filteredItems: [TrackedItem] = []
+
+        var totalEpoch: UInt64 = .max
+        var totalFormatted: String = ""
+
+        var selectedItemEpoch: UInt64 = .max
+        var selectedItem: TrackedItem?
+
+        var statsEpoch: UInt64 = .max
+        var stats: PriceStatsSummary?
+
+        var chartHistoryEpoch: UInt64 = .max
+        var chartHistory: [PricePoint] = []
     }
+
+    private var derivedCacheEpoch: UInt64 = 0
+    private let derivedCache = DerivedCache()
+
     private var lastAppliedDockPalette: AccentPalette?
     private var lastAppliedTheme: AppThemePreference?
     private weak var mainWindow: NSWindow?
     private weak var popoverWindow: NSWindow?
+    private var activePreviewIsMenuBarPopover: Bool = false
     private var launchObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
     private var versionTapCount: Int = 0
+    private var settingsSaveTask: Task<Void, Never>?
+
+    public var isPopoverCurrentlyVisible: Bool {
+        popoverWindow?.isVisible == true
+    }
 
     // MARK: - Core dependencies
     public let repo: DiscountRepository
@@ -69,37 +116,53 @@ public final class DashboardViewModel: ObservableObject {
     private var extensionBridge: LocalExtensionBridge?
 
     // MARK: - Persisted data state
-    @Published public var allItems: [TrackedItem] = []
-    @Published public var groups: [ItemGroup] = []
-    @Published public var groupMemberships: [Int64: Set<Int64>] = [:]
+    @Published public var allItems: [TrackedItem] = [] {
+        didSet { derivedCacheEpoch &+= 1 }
+    }
+    @Published public var groups: [ItemGroup] = [] {
+        didSet { derivedCacheEpoch &+= 1 }
+    }
+    @Published public var groupMemberships: [Int64: Set<Int64>] = [:] {
+        didSet { derivedCacheEpoch &+= 1 }
+    }
     @Published public var notifications: [DealNotification] = []
     @Published public var unreadCount: Int = 0
-    @Published public var settings: AppSettings = .default
+    @Published public var settings: AppSettings = .default {
+        didSet { derivedCacheEpoch &+= 1 }
+    }
 
     // MARK: - Selection & detail state
     @Published public var selectedItemId: Int64? {
         didSet {
             if selectedItemId != oldValue {
+                derivedCacheEpoch &+= 1
                 loadSelectedItemDetails()
                 syncStorePagePreview()
             }
         }
     }
-    @Published public var selectedHistory: [PricePoint] = []
+    @Published public var selectedHistory: [PricePoint] = [] {
+        didSet { derivedCacheEpoch &+= 1 }
+    }
     @Published public var selectedSources: [TrackedItemSource] = []
     @Published public var selectedSourceHistory: [Int64: [SourcePricePoint]] = [:]
-    @Published public var chartRange: ChartRange = .all
+    @Published public var chartRange: ChartRange = .all {
+        didSet { derivedCacheEpoch &+= 1 }
+    }
     @Published public var isHistoryLogExpanded: Bool = false
 
     // MARK: - Store Page Preview UI state (v0.9.1)
     @Published public var isStorePagePreviewFullscreen: Bool = false
     @Published public var isStorePreviewSettingsOpen: Bool = false
     @Published public var storePreviewSettingsAnchoredTop: Bool = false
-    @Published public var activePreviewIsMenuBarPopover: Bool = false
 
     // MARK: - Sidebar filter / sort / multi-select
-    @Published public var searchQuery: String = ""
-    @Published public var filterMode: SidebarFilterMode = .all
+    @Published public var searchQuery: String = "" {
+        didSet { derivedCacheEpoch &+= 1 }
+    }
+    @Published public var filterMode: SidebarFilterMode = .all {
+        didSet { derivedCacheEpoch &+= 1 }
+    }
     @Published public var isMultiSelectMode: Bool = false
     @Published public var selectedBulkIds: Set<Int64> = []
 
@@ -232,9 +295,11 @@ public final class DashboardViewModel: ObservableObject {
             let intervalHours = await MainActor.run {
                 weakBox.value?.settings.checkIntervalHours ?? 24
             }
-            _ = await checkSvc.refreshDueItems(intervalHours: intervalHours)
-            await MainActor.run {
-                weakBox.value?.reloadAll()
+            let counts = await checkSvc.refreshDueItems(intervalHours: intervalHours)
+            if counts.succeeded > 0 || counts.failed > 0 {
+                await MainActor.run {
+                    weakBox.value?.reloadAll()
+                }
             }
         }
 
@@ -243,7 +308,7 @@ public final class DashboardViewModel: ObservableObject {
             priceCheckService: checkSvc,
             onItemTracked: { itemId in
                 weakBox.value?.reloadAll()
-                weakBox.value?.selectedItemId = itemId
+                weakBox.value?.selectItem(id: itemId)
                 weakBox.value?.showStatus("Added from browser extension")
             }
         )
@@ -253,8 +318,12 @@ public final class DashboardViewModel: ObservableObject {
             statusMessage = "Database could not be opened (\(dbOpenError ?? "unknown error")). Changes won't persist."
             statusIsError = true
         }
-        applyDockIcon(for: settings.accentPalette)
-        applyTheme(settings.theme)
+        if lastAppliedDockPalette != settings.accentPalette {
+            applyDockIcon(for: settings.accentPalette)
+        }
+        if lastAppliedTheme != settings.theme {
+            applyTheme(settings.theme)
+        }
         launchObserver = NotificationCenter.default.addObserver(
             forName: .wishPalAppDidFinishLaunching,
             object: nil,
@@ -262,8 +331,12 @@ public final class DashboardViewModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.applyTheme(self.settings.theme)
-                self.applyDockIcon(for: self.settings.accentPalette)
+                if self.lastAppliedTheme != self.settings.theme {
+                    self.applyTheme(self.settings.theme)
+                }
+                if self.lastAppliedDockPalette != self.settings.accentPalette {
+                    self.applyDockIcon(for: self.settings.accentPalette)
+                }
             }
         }
         terminateObserver = NotificationCenter.default.addObserver(
@@ -271,23 +344,27 @@ public final class DashboardViewModel: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.shutdown()
             }
         }
         if let first = filteredItems.first {
             selectedItemId = first.id
+        } else {
+            syncStorePagePreview()
         }
-        syncStorePagePreview()
         notificationManager.requestAuthorizationIfPossible()
         extensionBridge?.start()
         scheduler?.start(intervalHours: settings.checkIntervalHours)
         AppLogger.info("WishPal v\(Self.currentVersionTag) launched with \(allItems.count) tracked item(s) [palette: \(settings.accentPalette.rawValue)]")
 
-        Task {
+        Task.detached(priority: .utility) {
             let refreshed = await LiveCurrencyService.refreshRates()
             if refreshed {
                 AppLogger.info("Live currency exchange rates refreshed")
+                await MainActor.run {
+                    weakBox.value?.invalidateDerivedCacheAndNotify()
+                }
             }
         }
 
@@ -296,7 +373,19 @@ public final class DashboardViewModel: ObservableObject {
         }
     }
 
+    private func invalidateDerivedCacheAndNotify() {
+        derivedCacheEpoch &+= 1
+        objectWillChange.send()
+    }
+
+    public func selectItem(id: Int64?) {
+        if selectedItemId != id {
+            selectedItemId = id
+        }
+    }
+
     public func shutdown() {
+        settingsSaveTask?.cancel()
         productSearchTask?.cancel()
         usedSearchTask?.cancel()
         comparisonTask?.cancel()
@@ -309,6 +398,7 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     deinit {
+        settingsSaveTask?.cancel()
         productSearchTask?.cancel()
         usedSearchTask?.cancel()
         comparisonTask?.cancel()
@@ -323,11 +413,21 @@ public final class DashboardViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Computed Properties
+    // MARK: - Computed Properties (Epoch-Cached)
 
     public var selectedItem: TrackedItem? {
-        guard let id = selectedItemId else { return nil }
-        return allItems.first { $0.id == id }
+        if derivedCache.selectedItemEpoch == derivedCacheEpoch {
+            return derivedCache.selectedItem
+        }
+        let resolved: TrackedItem?
+        if let id = selectedItemId {
+            resolved = allItems.first { $0.id == id }
+        } else {
+            resolved = nil
+        }
+        derivedCache.selectedItem = resolved
+        derivedCache.selectedItemEpoch = derivedCacheEpoch
+        return resolved
     }
 
     public var viewLayout: ViewLayoutPreferences {
@@ -384,12 +484,19 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     public var filteredItems: [TrackedItem] {
+        if derivedCache.filteredItemsEpoch == derivedCacheEpoch {
+            return derivedCache.filteredItems
+        }
+
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         let filtered = allItems.filter { item in
             if !query.isEmpty {
-                let haystack = "\(item.title) \(item.shopId) \(item.notes ?? "") \(item.ean ?? "")".lowercased()
-                if !haystack.contains(query) { return false }
+                let matches = item.title.localizedCaseInsensitiveContains(query)
+                    || item.shopId.localizedCaseInsensitiveContains(query)
+                    || (item.notes?.localizedCaseInsensitiveContains(query) ?? false)
+                    || (item.ean?.localizedCaseInsensitiveContains(query) ?? false)
+                if !matches { return false }
             }
 
             switch filterMode {
@@ -406,7 +513,10 @@ public final class DashboardViewModel: ObservableObject {
             }
         }
 
-        return sortItems(filtered, by: settings.sortOption)
+        let sorted = sortItems(filtered, by: settings.sortOption)
+        derivedCache.filteredItems = sorted
+        derivedCache.filteredItemsEpoch = derivedCacheEpoch
+        return sorted
     }
 
     private func sortItems(_ items: [TrackedItem], by option: WishlistSortOption) -> [TrackedItem] {
@@ -455,6 +565,9 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     public var totalWishlistValueFormatted: String {
+        if derivedCache.totalEpoch == derivedCacheEpoch {
+            return derivedCache.totalFormatted
+        }
         let excludedGroupIds = Set(groups.filter(\.excludeFromTotal).map(\.id))
         var totalCents = 0
         for item in filteredItems {
@@ -466,18 +579,33 @@ public final class DashboardViewModel: ObservableObject {
                 totalCents += converted
             }
         }
-        return CurrencyFormatter.formatCents(totalCents, currency: settings.displayCurrency)
+        let formatted = CurrencyFormatter.formatCents(totalCents, currency: settings.displayCurrency)
+        derivedCache.totalFormatted = formatted
+        derivedCache.totalEpoch = derivedCacheEpoch
+        return formatted
     }
 
     public var selectedItemStats: PriceStatsSummary {
-        guard let item = selectedItem else {
-            return PriceStatsCalculator.calculate(history: [], currentPriceCents: nil, currency: settings.displayCurrency)
+        if derivedCache.statsEpoch == derivedCacheEpoch, let cached = derivedCache.stats {
+            return cached
         }
-        return PriceStatsCalculator.calculate(
-            history: selectedHistory,
-            currentPriceCents: item.currentPriceCents,
-            currency: item.currency
-        )
+        let computed: PriceStatsSummary
+        if let item = selectedItem {
+            computed = PriceStatsCalculator.calculate(
+                history: selectedHistory,
+                currentPriceCents: item.currentPriceCents,
+                currency: item.currency
+            )
+        } else {
+            computed = PriceStatsCalculator.calculate(
+                history: [],
+                currentPriceCents: nil,
+                currency: settings.displayCurrency
+            )
+        }
+        derivedCache.stats = computed
+        derivedCache.statsEpoch = derivedCacheEpoch
+        return computed
     }
 
     public var isSelectedItemTrueHistoricalLow: Bool {
@@ -503,20 +631,31 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     public var filteredChartHistory: [PricePoint] {
-        guard !selectedHistory.isEmpty else { return [] }
-        let daysBack: Int?
-        switch chartRange {
-        case .sevenDays: daysBack = 7
-        case .thirtyDays: daysBack = 30
-        case .ninetyDays: daysBack = 90
-        case .all: daysBack = nil
+        if derivedCache.chartHistoryEpoch == derivedCacheEpoch {
+            return derivedCache.chartHistory
         }
-        guard let days = daysBack,
-              let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Date()) else {
-            return selectedHistory
+        let result: [PricePoint]
+        if selectedHistory.isEmpty {
+            result = []
+        } else {
+            let daysBack: Int?
+            switch chartRange {
+            case .sevenDays: daysBack = 7
+            case .thirtyDays: daysBack = 30
+            case .ninetyDays: daysBack = 90
+            case .all: daysBack = nil
+            }
+            if let days = daysBack,
+               let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Date()) {
+                let filtered = selectedHistory.filter { $0.date >= cutoff }
+                result = filtered.isEmpty ? selectedHistory : filtered
+            } else {
+                result = selectedHistory
+            }
         }
-        let filtered = selectedHistory.filter { $0.date >= cutoff }
-        return filtered.isEmpty ? selectedHistory : filtered
+        derivedCache.chartHistory = result
+        derivedCache.chartHistoryEpoch = derivedCacheEpoch
+        return result
     }
 
     public func groups(for itemId: Int64) -> [ItemGroup] {
@@ -525,24 +664,42 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     public func itemCount(for groupId: Int64) -> Int {
-        allItems.filter { groupMemberships[$0.id]?.contains(groupId) == true }.count
+        var count = 0
+        for item in allItems where groupMemberships[item.id]?.contains(groupId) == true {
+            count += 1
+        }
+        return count
     }
 
     // MARK: - Reloading
 
     public func reloadAll() {
+        let newItems: [TrackedItem]
+        let newGroups: [ItemGroup]
+        let newMemberships: [Int64: Set<Int64>]
+        let newNotifications: [DealNotification]
+        let newUnread: Int
+        let newSettings: AppSettings
         do {
-            allItems = try repo.getAllItems()
-            groups = try repo.getAllGroups()
-            groupMemberships = try repo.getAllGroupMemberships()
-            notifications = try repo.getNotifications(limit: 50)
-            unreadCount = try repo.getUnreadNotificationCount()
-            settings = try repo.getSettings()
+            newItems = try repo.getAllItems()
+            newGroups = try repo.getAllGroups()
+            newMemberships = try repo.getAllGroupMemberships()
+            newNotifications = try repo.getNotifications(limit: 50)
+            newUnread = try repo.getUnreadNotificationCount()
+            newSettings = try repo.getSettings()
         } catch {
             AppLogger.error("Database reload failed: \(error.localizedDescription)")
             showStatus("Could not reload database: \(error.localizedDescription)", isError: true)
             return
         }
+
+        if allItems != newItems { allItems = newItems }
+        if groups != newGroups { groups = newGroups }
+        if groupMemberships != newMemberships { groupMemberships = newMemberships }
+        if notifications != newNotifications { notifications = newNotifications }
+        if unreadCount != newUnread { unreadCount = newUnread }
+        if settings != newSettings { settings = newSettings }
+
         if lastAppliedDockPalette != settings.accentPalette {
             applyDockIcon(for: settings.accentPalette)
         }
@@ -555,8 +712,8 @@ public final class DashboardViewModel: ObservableObject {
             muted: settings.storePagePreviewMuted
         )
         if !settings.viewLayout.showStorePagePreview {
-            isStorePagePreviewFullscreen = false
-            isStorePreviewSettingsOpen = false
+            if isStorePagePreviewFullscreen { isStorePagePreviewFullscreen = false }
+            if isStorePreviewSettingsOpen { isStorePreviewSettingsOpen = false }
         }
         if selectedItemId != nil && !allItems.contains(where: { $0.id == selectedItemId }) {
             selectedItemId = filteredItems.first?.id
@@ -566,21 +723,25 @@ public final class DashboardViewModel: ObservableObject {
         syncStorePagePreview()
     }
 
+    public func selectItem(id: Int64?) {
+        guard selectedItemId != id else { return }
+        selectedItemId = id
+    }
+
     public func loadSelectedItemDetails() {
         guard let id = selectedItemId else {
-            selectedHistory = []
-            selectedSources = []
-            selectedSourceHistory = [:]
+            if !selectedHistory.isEmpty { selectedHistory = [] }
+            if !selectedSources.isEmpty { selectedSources = [] }
+            if !selectedSourceHistory.isEmpty { selectedSourceHistory = [:] }
             return
         }
-        selectedHistory = (try? repo.getPriceHistory(itemId: id)) ?? []
-        let srcs = (try? repo.getItemSources(itemId: id)) ?? []
-        selectedSources = srcs
-        var map: [Int64: [SourcePricePoint]] = [:]
-        for src in srcs {
-            map[src.id] = (try? repo.getSourcePriceHistory(sourceId: src.id)) ?? []
-        }
-        selectedSourceHistory = map
+        let nextHistory = (try? repo.getPriceHistory(itemId: id)) ?? []
+        let nextSources = (try? repo.getItemSources(itemId: id)) ?? []
+        let nextMap = (try? repo.getSourcePriceHistoryMap(for: nextSources.map(\.id))) ?? [:]
+
+        if selectedHistory != nextHistory { selectedHistory = nextHistory }
+        if selectedSources != nextSources { selectedSources = nextSources }
+        if selectedSourceHistory != nextMap { selectedSourceHistory = nextMap }
     }
 
     // MARK: - Add & Browser Capture
@@ -615,7 +776,7 @@ public final class DashboardViewModel: ObservableObject {
             return
         }
 
-        lastFailedURL = nil
+        if lastFailedURL != nil { lastFailedURL = nil }
         isAddingItem = true
         let category = newItemCategory
         let checkSvc = priceCheckService
@@ -627,17 +788,17 @@ public final class DashboardViewModel: ObservableObject {
             vm.isAddingItem = false
             if result.isSuccess, let item = result.item {
                 vm.newItemURL = ""
-                vm.lastFailedURL = nil
+                if vm.lastFailedURL != nil { vm.lastFailedURL = nil }
                 vm.clearProductSearch()
                 vm.dismissDuplicateBanner()
                 vm.reloadAll()
-                vm.selectedItemId = item.id
-                vm.isAddBarVisible = false
+                vm.selectItem(id: item.id)
+                if vm.isAddBarVisible { vm.isAddBarVisible = false }
                 AppLogger.info("Added item '\(item.title)' at \(item.formattedCurrentPrice)")
                 vm.showStatus("Tracking \(item.title) at \(item.formattedCurrentPrice)")
             } else if result.isDuplicate, let existing = result.item {
-                vm.lastFailedURL = nil
-                vm.selectedItemId = existing.id
+                if vm.lastFailedURL != nil { vm.lastFailedURL = nil }
+                vm.selectItem(id: existing.id)
                 vm.presentDuplicateBanner(
                     item: existing,
                     candidateURL: url,
@@ -725,13 +886,13 @@ public final class DashboardViewModel: ObservableObject {
         usedSearchTask?.cancel()
         productSearchTask = nil
         usedSearchTask = nil
-        searchCandidates = []
-        usedSearchCandidates = []
-        usedMarketplaceLinks = []
-        lastProductSearchQuery = ""
-        isSearchingProducts = false
-        isSearchingUsed = false
-        hasCompletedProductSearch = false
+        if !searchCandidates.isEmpty { searchCandidates = [] }
+        if !usedSearchCandidates.isEmpty { usedSearchCandidates = [] }
+        if !usedMarketplaceLinks.isEmpty { usedMarketplaceLinks = [] }
+        if !lastProductSearchQuery.isEmpty { lastProductSearchQuery = "" }
+        if isSearchingProducts { isSearchingProducts = false }
+        if isSearchingUsed { isSearchingUsed = false }
+        if hasCompletedProductSearch { hasCompletedProductSearch = false }
     }
 
     public func trackSearchCandidate(_ candidate: ProductSearchCandidate) {
@@ -895,9 +1056,9 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     public func dismissDuplicateBanner() {
-        duplicateMatchItem = nil
-        duplicateCandidateURL = nil
-        duplicateBannerMessage = nil
+        if duplicateMatchItem != nil { duplicateMatchItem = nil }
+        if duplicateCandidateURL != nil { duplicateCandidateURL = nil }
+        if duplicateBannerMessage != nil { duplicateBannerMessage = nil }
     }
 
     // MARK: - Refresh
@@ -942,12 +1103,23 @@ public final class DashboardViewModel: ObservableObject {
 
         let checkSvc = priceCheckService
         let weakBox = WeakDashboardBox(self)
+        let throttle = RefreshProgressThrottle()
         refreshTask = Task {
             let stats = await checkSvc.refreshAll { progress in
+                guard throttle.shouldPublish(completed: progress.completed, total: progress.total) else {
+                    return
+                }
                 Task { @MainActor in
-                    weakBox.value?.refreshCompleted = progress.completed
-                    weakBox.value?.refreshTotal = progress.total
-                    weakBox.value?.refreshCurrentTitle = progress.currentTitle
+                    guard let vm = weakBox.value else { return }
+                    if vm.refreshCompleted != progress.completed {
+                        vm.refreshCompleted = progress.completed
+                    }
+                    if vm.refreshTotal != progress.total {
+                        vm.refreshTotal = progress.total
+                    }
+                    if vm.refreshCurrentTitle != progress.currentTitle {
+                        vm.refreshCurrentTitle = progress.currentTitle
+                    }
                 }
             }
             weakBox.value?.isRefreshingAll = false
@@ -1154,30 +1326,35 @@ public final class DashboardViewModel: ObservableObject {
                 lastDeletedGroups = []
                 withAnimation { isUndoBannerVisible = false }
                 reloadAll()
-                selectedItemId = existing.id
+                selectItem(id: existing.id)
                 showStatus("Item is already tracked: \(existing.title)")
                 return
             }
 
-            let restoredId = try repo.insertItem(deleted)
-            for pt in lastDeletedHistory {
-                try repo.upsertDailyPrice(
-                    itemId: restoredId,
-                    recordedDate: pt.recordedDate,
-                    priceCents: pt.priceCents,
-                    originalPriceCents: pt.originalPriceCents,
-                    recordedUtc: pt.recordedUtc
-                )
-            }
-            for gid in lastDeletedGroups {
-                try repo.setItemGroupMembership(itemId: restoredId, groupId: gid, isMember: true)
+            let historyToRestore = lastDeletedHistory
+            let groupsToRestore = lastDeletedGroups
+            let restoredId: Int64 = try repo.performTransaction {
+                let insertedId = try repo.insertItem(deleted)
+                for pt in historyToRestore {
+                    try repo.upsertDailyPrice(
+                        itemId: insertedId,
+                        recordedDate: pt.recordedDate,
+                        priceCents: pt.priceCents,
+                        originalPriceCents: pt.originalPriceCents,
+                        recordedUtc: pt.recordedUtc
+                    )
+                }
+                for gid in groupsToRestore {
+                    try repo.setItemGroupMembership(itemId: insertedId, groupId: gid, isMember: true)
+                }
+                return insertedId
             }
             lastDeletedItem = nil
             lastDeletedHistory = []
             lastDeletedGroups = []
             withAnimation { isUndoBannerVisible = false }
             reloadAll()
-            selectedItemId = restoredId
+            selectItem(id: restoredId)
             showStatus("Restored \(deleted.title)")
         } catch {
             AppLogger.error("Could not restore item: \(error.localizedDescription)")
@@ -1200,13 +1377,15 @@ public final class DashboardViewModel: ObservableObject {
         guard !ids.isEmpty else { return }
         var succeeded = 0
         var failed = 0
-        for id in ids {
-            do {
-                try repo.deleteItem(id: id)
-                succeeded += 1
-            } catch {
-                failed += 1
-                AppLogger.error("Bulk delete failed for item #\(id): \(error.localizedDescription)")
+        _ = try? repo.performTransaction {
+            for id in ids {
+                do {
+                    try repo.deleteItem(id: id)
+                    succeeded += 1
+                } catch {
+                    failed += 1
+                    AppLogger.error("Bulk delete failed for item #\(id): \(error.localizedDescription)")
+                }
             }
         }
         selectedBulkIds.removeAll()
@@ -1224,13 +1403,15 @@ public final class DashboardViewModel: ObservableObject {
         guard !ids.isEmpty else { return }
         var succeeded = 0
         var failed = 0
-        for id in ids {
-            do {
-                try repo.setItemGroupMembership(itemId: id, groupId: groupId, isMember: true)
-                succeeded += 1
-            } catch {
-                failed += 1
-                AppLogger.error("Bulk group assign failed for item #\(id): \(error.localizedDescription)")
+        _ = try? repo.performTransaction {
+            for id in ids {
+                do {
+                    try repo.setItemGroupMembership(itemId: id, groupId: groupId, isMember: true)
+                    succeeded += 1
+                } catch {
+                    failed += 1
+                    AppLogger.error("Bulk group assign failed for item #\(id): \(error.localizedDescription)")
+                }
             }
         }
         selectedBulkIds.removeAll()
@@ -1248,13 +1429,15 @@ public final class DashboardViewModel: ObservableObject {
         guard !ids.isEmpty else { return }
         var succeeded = 0
         var failed = 0
-        for id in ids {
-            do {
-                try repo.setItemCategory(id: id, category: category)
-                succeeded += 1
-            } catch {
-                failed += 1
-                AppLogger.error("Bulk category update failed for item #\(id): \(error.localizedDescription)")
+        _ = try? repo.performTransaction {
+            for id in ids {
+                do {
+                    try repo.setItemCategory(id: id, category: category)
+                    succeeded += 1
+                } catch {
+                    failed += 1
+                    AppLogger.error("Bulk category update failed for item #\(id): \(error.localizedDescription)")
+                }
             }
         }
         selectedBulkIds.removeAll()
@@ -1276,8 +1459,8 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     public func clearBulkSelection() {
-        selectedBulkIds.removeAll()
-        isMultiSelectMode = false
+        if !selectedBulkIds.isEmpty { selectedBulkIds.removeAll() }
+        if isMultiSelectMode { isMultiSelectMode = false }
     }
 
     public func bulkSetPriority(_ priority: Int) {
@@ -1286,13 +1469,15 @@ public final class DashboardViewModel: ObservableObject {
         guard !ids.isEmpty else { return }
         var succeeded = 0
         var failed = 0
-        for id in ids {
-            do {
-                try repo.setItemPriority(id: id, priority: clamped)
-                succeeded += 1
-            } catch {
-                failed += 1
-                AppLogger.error("Bulk priority update failed for item #\(id): \(error.localizedDescription)")
+        _ = try? repo.performTransaction {
+            for id in ids {
+                do {
+                    try repo.setItemPriority(id: id, priority: clamped)
+                    succeeded += 1
+                } catch {
+                    failed += 1
+                    AppLogger.error("Bulk priority update failed for item #\(id): \(error.localizedDescription)")
+                }
             }
         }
         selectedBulkIds.removeAll()
@@ -1314,13 +1499,15 @@ public final class DashboardViewModel: ObservableObject {
         let shouldMute = selectedItems.contains { !$0.isMuted }
         var succeeded = 0
         var failed = 0
-        for id in ids {
-            do {
-                try repo.setItemMuted(id: id, isMuted: shouldMute)
-                succeeded += 1
-            } catch {
-                failed += 1
-                AppLogger.error("Bulk mute update failed for item #\(id): \(error.localizedDescription)")
+        _ = try? repo.performTransaction {
+            for id in ids {
+                do {
+                    try repo.setItemMuted(id: id, isMuted: shouldMute)
+                    succeeded += 1
+                } catch {
+                    failed += 1
+                    AppLogger.error("Bulk mute update failed for item #\(id): \(error.localizedDescription)")
+                }
             }
         }
         selectedBulkIds.removeAll()
@@ -1670,6 +1857,9 @@ public final class DashboardViewModel: ObservableObject {
         let oldInterval = copy.checkIntervalHours
         let oldTheme = copy.theme
         mutate(&copy)
+        guard copy != settings else { return }
+        settingsSaveTask?.cancel()
+        settingsSaveTask = nil
         settings = copy
         _ = runDB("Save settings", { try repo.saveSettings(copy) })
         if copy.checkIntervalHours != oldInterval {
@@ -1677,6 +1867,26 @@ public final class DashboardViewModel: ObservableObject {
         }
         if copy.theme != oldTheme {
             applyTheme(copy.theme)
+        }
+    }
+
+    /// Updates `settings` immediately in memory and debounces the SQLite write so continuous sliders never stall `@MainActor`.
+    public func updateSettingsDebounced(_ mutate: (inout AppSettings) -> Void) {
+        var copy = settings
+        mutate(&copy)
+        guard copy != settings else { return }
+        settings = copy
+        settingsSaveTask?.cancel()
+        let weakBox = WeakDashboardBox(self)
+        settingsSaveTask = Task {
+            do {
+                try await Task.sleep(nanoseconds: 220_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let vm = weakBox.value else { return }
+            let snapshot = vm.settings
+            _ = vm.runDB("Save settings", { try vm.repo.saveSettings(snapshot) })
         }
     }
 
@@ -1688,25 +1898,38 @@ public final class DashboardViewModel: ObservableObject {
         case .system: appearance = nil
         }
         NSApp?.appearance = appearance
-        NSApp?.windows.forEach { $0.appearance = appearance }
-        popoverWindow?.appearance = appearance
-        mainWindow?.appearance = appearance
+        NSApp?.windows.forEach { window in
+            if window.appearance?.name != appearance?.name {
+                window.appearance = appearance
+            }
+        }
+        if popoverWindow?.appearance?.name != appearance?.name {
+            popoverWindow?.appearance = appearance
+        }
+        if mainWindow?.appearance?.name != appearance?.name {
+            mainWindow?.appearance = appearance
+        }
         lastAppliedTheme = preference
         AppLogger.info("Theme applied app-wide: \(preference.rawValue)")
     }
 
     public func registerWindow(_ window: NSWindow, isMenuBarPopover: Bool) {
+        let previousWindow = isMenuBarPopover ? popoverWindow : mainWindow
         if isMenuBarPopover {
             popoverWindow = window
         } else {
             mainWindow = window
-            window.identifier = NSUserInterfaceItemIdentifier("main-window")
+            if window.identifier?.rawValue != "main-window" {
+                window.identifier = NSUserInterfaceItemIdentifier("main-window")
+            }
         }
         let target = nsAppearance
         if window.appearance?.name != target?.name {
             window.appearance = target
         }
-        if window.isVisible {
+        let didWindowChange = (previousWindow !== window)
+        let didModeChange = (activePreviewIsMenuBarPopover != isMenuBarPopover)
+        if window.isVisible && (didWindowChange || didModeChange) {
             activePreviewIsMenuBarPopover = isMenuBarPopover
             syncStorePagePreview()
         }
@@ -1734,9 +1957,15 @@ public final class DashboardViewModel: ObservableObject {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self else { return }
-            self.applyTheme(self.settings.theme)
+            if self.lastAppliedTheme != self.settings.theme {
+                self.applyTheme(self.settings.theme)
+            }
             self.activePreviewIsMenuBarPopover = false
             if let window = self.resolveMainWindow() {
+                let target = self.nsAppearance
+                if window.appearance?.name != target?.name {
+                    window.appearance = target
+                }
                 if window.isMiniaturized {
                     window.deminiaturize(nil)
                 }
@@ -1760,6 +1989,7 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     public func setAccentPalette(_ palette: AccentPalette) {
+        guard settings.accentPalette != palette else { return }
         settings.accentPalette = palette
         _ = runDB("Save accent palette", { try repo.saveAccentPalette(palette) })
         applyDockIcon(for: palette)
@@ -1800,8 +2030,8 @@ public final class DashboardViewModel: ObservableObject {
     public func applyLayoutPreset(_ preset: ViewLayoutPreferences) {
         updateSettings { $0.viewLayout = preset }
         if !preset.showStorePagePreview {
-            isStorePagePreviewFullscreen = false
-            isStorePreviewSettingsOpen = false
+            if isStorePagePreviewFullscreen { isStorePagePreviewFullscreen = false }
+            if isStorePreviewSettingsOpen { isStorePreviewSettingsOpen = false }
             storePreviewController.hardUnload(statusMessage: "")
         } else {
             syncStorePagePreview()
@@ -1829,7 +2059,9 @@ public final class DashboardViewModel: ObservableObject {
         if let targetWindow {
             windowVisible = targetWindow.isVisible && !targetWindow.isMiniaturized
         } else {
-            windowVisible = NSApp?.windows.contains { $0.isVisible && !$0.isMiniaturized } ?? true
+            windowVisible = NSApp?.windows.contains {
+                $0.isVisible && !$0.isMiniaturized && $0.frame.width >= 300 && $0.frame.height >= 200
+            } ?? true
         }
         let windowActive = (NSApp?.isActive ?? true) && windowVisible
         storePreviewController.syncState(
@@ -1857,7 +2089,9 @@ public final class DashboardViewModel: ObservableObject {
 
     public func setStorePagePreviewHeight(_ height: Int, persist: Bool) {
         let clamped = min(1100, max(220, height))
-        settings.storePagePreviewHeight = clamped
+        if settings.storePagePreviewHeight != clamped {
+            settings.storePagePreviewHeight = clamped
+        }
         if persist {
             _ = runDB("Save store preview height", {
                 try repo.saveStorePagePreviewState(
@@ -1875,23 +2109,27 @@ public final class DashboardViewModel: ObservableObject {
     public func setStorePagePreviewAspectRatio(_ ratio: String) {
         let allowed: Set<String> = ["16:10", "16:9", "4:3", "Full"]
         let normalized = allowed.contains(ratio) ? ratio : "16:10"
+        guard settings.storePagePreviewAspectRatio != normalized else { return }
         settings.storePagePreviewAspectRatio = normalized
         persistStorePagePreviewOptions()
     }
 
     public func setStorePagePreviewZoomPercent(_ zoomPercent: Int) {
         let clamped = min(150, max(50, zoomPercent))
+        guard settings.storePagePreviewZoomPercent != clamped else { return }
         settings.storePagePreviewZoomPercent = clamped
         persistStorePagePreviewOptions()
     }
 
     public func setStorePagePreviewIdleMinutes(_ minutes: Int) {
         let clamped = min(60, max(0, minutes))
+        guard settings.storePagePreviewIdleMinutes != clamped else { return }
         settings.storePagePreviewIdleMinutes = clamped
         persistStorePagePreviewOptions()
     }
 
     public func setStorePagePreviewMuted(_ muted: Bool) {
+        guard settings.storePagePreviewMuted != muted else { return }
         settings.storePagePreviewMuted = muted
         persistStorePagePreviewOptions()
     }
@@ -1915,8 +2153,8 @@ public final class DashboardViewModel: ObservableObject {
     public func setShowStorePagePreview(_ enabled: Bool) {
         updateSettings { $0.viewLayout.showStorePagePreview = enabled }
         if !enabled {
-            isStorePagePreviewFullscreen = false
-            isStorePreviewSettingsOpen = false
+            if isStorePagePreviewFullscreen { isStorePagePreviewFullscreen = false }
+            if isStorePreviewSettingsOpen { isStorePreviewSettingsOpen = false }
             storePreviewController.hardUnload(statusMessage: "")
         } else {
             syncStorePagePreview()
@@ -1938,13 +2176,17 @@ public final class DashboardViewModel: ObservableObject {
                 )
             })
         }
-        isStorePagePreviewFullscreen = true
+        if !isStorePagePreviewFullscreen {
+            isStorePagePreviewFullscreen = true
+        }
         syncStorePagePreview(isMenuBarPopoverOverride: isMenuBarPopover)
     }
 
     public func exitStorePagePreviewFullscreen() {
-        isStorePagePreviewFullscreen = false
-        if storePreviewSettingsAnchoredTop {
+        if isStorePagePreviewFullscreen {
+            isStorePagePreviewFullscreen = false
+        }
+        if storePreviewSettingsAnchoredTop && isStorePreviewSettingsOpen {
             isStorePreviewSettingsOpen = false
         }
         syncStorePagePreview()
@@ -1953,15 +2195,18 @@ public final class DashboardViewModel: ObservableObject {
     public func toggleStorePreviewSettings(anchoredTop: Bool) {
         let next = !(isStorePreviewSettingsOpen && storePreviewSettingsAnchoredTop == anchoredTop)
         closeAllPopovers()
-        storePreviewSettingsAnchoredTop = anchoredTop
-        isStorePreviewSettingsOpen = next
+        if storePreviewSettingsAnchoredTop != anchoredTop {
+            storePreviewSettingsAnchoredTop = anchoredTop
+        }
+        if isStorePreviewSettingsOpen != next {
+            isStorePreviewSettingsOpen = next
+        }
     }
 
     public func reloadStorePagePreview(isMenuBarPopover: Bool? = nil) {
         if let isMenuBarPopover {
             activePreviewIsMenuBarPopover = isMenuBarPopover
         }
-        syncStorePagePreview()
         storePreviewController.reload()
     }
 
@@ -1982,9 +2227,11 @@ public final class DashboardViewModel: ObservableObject {
             if persistWindowSize {
                 let w = Int(window.frame.width.rounded())
                 let h = Int(window.frame.height.rounded())
-                updateSettings {
-                    $0.widgetWidth = w
-                    $0.widgetHeight = h
+                if settings.widgetWidth != w || settings.widgetHeight != h {
+                    updateSettings {
+                        $0.widgetWidth = w
+                        $0.widgetHeight = h
+                    }
                 }
             }
             return 0
@@ -2016,14 +2263,21 @@ public final class DashboardViewModel: ObservableObject {
         }
 
         let targetFrame = NSRect(x: newOriginX, y: newOriginY, width: desiredWinW, height: desiredWinH)
-        window.setFrame(targetFrame, display: true, animate: false)
+        if abs(window.frame.width - targetFrame.width) >= 1
+            || abs(window.frame.height - targetFrame.height) >= 1
+            || abs(window.frame.origin.x - targetFrame.origin.x) >= 1
+            || abs(window.frame.origin.y - targetFrame.origin.y) >= 1 {
+            window.setFrame(targetFrame, display: persistWindowSize, animate: false)
+        }
 
         if persistWindowSize {
             let w = Int(targetFrame.width.rounded())
             let h = Int(targetFrame.height.rounded())
-            updateSettings {
-                $0.widgetWidth = w
-                $0.widgetHeight = h
+            if settings.widgetWidth != w || settings.widgetHeight != h {
+                updateSettings {
+                    $0.widgetWidth = w
+                    $0.widgetHeight = h
+                }
             }
         }
         return max(0, desiredWinH - startWindowFrame.height)
@@ -2394,24 +2648,24 @@ public final class DashboardViewModel: ObservableObject {
     // MARK: - Helpers
 
     public func showStatus(_ message: String, isError: Bool = false) {
-        statusMessage = message
-        statusIsError = isError
+        if statusMessage != message { statusMessage = message }
+        if statusIsError != isError { statusIsError = isError }
         statusDismissTask?.cancel()
         let timeout: UInt64 = isError ? 10_000_000_000 : 4_500_000_000
+        let weakBox = WeakDashboardBox(self)
         statusDismissTask = Task {
             try? await Task.sleep(nanoseconds: timeout)
-            if !Task.isCancelled {
-                self.statusMessage = nil
-                self.lastFailedURL = nil
-            }
+            guard !Task.isCancelled, let vm = weakBox.value else { return }
+            if vm.statusMessage != nil { vm.statusMessage = nil }
+            if vm.lastFailedURL != nil { vm.lastFailedURL = nil }
         }
     }
 
     public func closeAllPopovers() {
-        isNotificationsOpen = false
-        isCustomizeViewOpen = false
-        isSettingsOpen = false
-        isStorePreviewSettingsOpen = false
+        if isNotificationsOpen { isNotificationsOpen = false }
+        if isCustomizeViewOpen { isCustomizeViewOpen = false }
+        if isSettingsOpen { isSettingsOpen = false }
+        if isStorePreviewSettingsOpen { isStorePreviewSettingsOpen = false }
     }
 
     public func triggerSearchFocus() {

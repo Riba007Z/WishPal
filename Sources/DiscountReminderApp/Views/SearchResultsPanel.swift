@@ -148,32 +148,35 @@ public struct SearchResultsPanel: View {
                 Spacer()
             }
             .padding(.vertical, 8)
-        } else if viewModel.sortedSearchCandidates.isEmpty {
-            HStack(spacing: 8) {
-                Image(systemName: "tray")
-                    .foregroundStyle(Color.secondary)
-                Text("No retail results found. Try a shorter query, pick another category, or use Browser Capture.")
-                    .scaledFont(size: 11.5)
-                    .foregroundStyle(Color.secondary)
-                Spacer()
-                Button {
-                    viewModel.openBrowserCapture(url: "https://www.amazon.de/s?k=\(encodedQuery(viewModel.lastProductSearchQuery))")
-                } label: {
-                    Label("Search in Browser", systemImage: "safari")
-                }
-                .buttonStyle(AppleGlassButtonStyle())
-            }
-            .padding(.vertical, 6)
         } else {
-            ScrollView {
-                LazyVStack(spacing: 6) {
-                    ForEach(viewModel.sortedSearchCandidates) { candidate in
-                        candidateRow(candidate, isUsedBadge: false)
+            let candidates = viewModel.sortedSearchCandidates
+            if candidates.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "tray")
+                        .foregroundStyle(Color.secondary)
+                    Text("No retail results found. Try a shorter query, pick another category, or use Browser Capture.")
+                        .scaledFont(size: 11.5)
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    Button {
+                        viewModel.openBrowserCapture(url: "https://www.amazon.de/s?k=\(encodedQuery(viewModel.lastProductSearchQuery))")
+                    } label: {
+                        Label("Search in Browser", systemImage: "safari")
                     }
+                    .buttonStyle(AppleGlassButtonStyle())
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(candidates) { candidate in
+                            candidateRow(candidate, isUsedBadge: false)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .frame(maxHeight: 240)
             }
-            .frame(maxHeight: 240)
         }
     }
 
@@ -276,17 +279,14 @@ public struct SearchResultsPanel: View {
         let isUsed = isUsedBadge || candidate.isUsed
 
         return HStack(spacing: 10) {
-            AsyncImage(url: candidate.imageUrl.flatMap(URL.init(string:))) { phase in
-                switch phase {
-                case .success(let image):
-                    image
-                        .resizable()
-                        .scaledToFit()
-                default:
-                    Image(systemName: isUsed ? "arrow.triangle.2.circlepath" : "bag.fill")
-                        .scaledFont(size: 15)
-                        .foregroundStyle(Color.secondary)
-                }
+            CachedProductImage(
+                urlString: candidate.imageUrl,
+                maxPixelSize: 80,
+                contentMode: .fit
+            ) {
+                Image(systemName: isUsed ? "arrow.triangle.2.circlepath" : "bag.fill")
+                    .scaledFont(size: 15)
+                    .foregroundStyle(Color.secondary)
             }
             .frame(width: 40, height: 40)
             .background(Color.primary.opacity(0.06))

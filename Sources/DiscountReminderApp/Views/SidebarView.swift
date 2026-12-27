@@ -18,7 +18,6 @@ private final class SidebarUIState: ObservableObject {
 
     @Published var renamingGroupId: Int64? = nil
     @Published var renameGroupDraft: String = ""
-    @Published var hoveredItemId: Int64? = nil
 
     func isGroupExpanded(_ groupId: Int64) -> Bool {
         !collapsedGroupIds.contains(groupId)
@@ -33,15 +32,15 @@ private final class SidebarUIState: ObservableObject {
     }
 
     func resetNewGroupDraft() {
-        newGroupName = ""
-        newGroupColorHex = ItemGroup.paletteHexes[0]
-        newGroupExcludeFromTotal = false
-        isCreatingGroup = false
+        if !newGroupName.isEmpty { newGroupName = "" }
+        if newGroupColorHex != ItemGroup.paletteHexes[0] { newGroupColorHex = ItemGroup.paletteHexes[0] }
+        if newGroupExcludeFromTotal { newGroupExcludeFromTotal = false }
+        if isCreatingGroup { isCreatingGroup = false }
     }
 
     func cancelRename() {
-        renamingGroupId = nil
-        renameGroupDraft = ""
+        if renamingGroupId != nil { renamingGroupId = nil }
+        if !renameGroupDraft.isEmpty { renameGroupDraft = "" }
     }
 }
 
@@ -70,6 +69,9 @@ public struct SidebarView: View {
     }
 
     public var body: some View {
+        let visibleItems = viewModel.filteredItems
+        let renderFolders = shouldRenderFolders
+
         VStack(spacing: 0) {
             // Search & Quick Controls
             VStack(spacing: 8) {
@@ -97,10 +99,12 @@ public struct SidebarView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .fill(Color.primary.opacity(0.08))
+                        .allowsHitTesting(false)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                        .allowsHitTesting(false)
                 )
 
                 // Sort + Select + View Toggle + Groups Row
@@ -157,8 +161,10 @@ public struct SidebarView: View {
                     // Folder / List view switch
                     HStack(spacing: 2) {
                         Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                uiState.viewModeOverride = true
+                            if uiState.viewModeOverride != true {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    uiState.viewModeOverride = true
+                                }
                             }
                         } label: {
                             Image(systemName: "folder.fill")
@@ -178,8 +184,10 @@ public struct SidebarView: View {
                         .help("Grouped folder view")
 
                         Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                uiState.viewModeOverride = false
+                            if uiState.viewModeOverride != false {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    uiState.viewModeOverride = false
+                                }
                             }
                         } label: {
                             Image(systemName: "list.bullet")
@@ -250,17 +258,17 @@ public struct SidebarView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
                             filterPill("All", isActive: viewModel.filterMode == .all) {
-                                viewModel.filterMode = .all
+                                if viewModel.filterMode != .all { viewModel.filterMode = .all }
                             }
                             filterPill("Favorites", symbol: "star.fill", isActive: viewModel.filterMode == .favorites) {
-                                viewModel.filterMode = .favorites
+                                if viewModel.filterMode != .favorites { viewModel.filterMode = .favorites }
                             }
                             filterPill("On Sale", symbol: "tag.fill", isActive: viewModel.filterMode == .onSale) {
-                                viewModel.filterMode = .onSale
+                                if viewModel.filterMode != .onSale { viewModel.filterMode = .onSale }
                             }
                             ForEach(ProductCategory.allCases.filter { $0 != .all }) { cat in
                                 filterPill(cat.displayName, isActive: viewModel.filterMode == .category(cat)) {
-                                    viewModel.filterMode = .category(cat)
+                                    if viewModel.filterMode != .category(cat) { viewModel.filterMode = .category(cat) }
                                 }
                             }
                             ForEach(viewModel.groups) { group in
@@ -269,7 +277,7 @@ public struct SidebarView: View {
                                     dotHex: group.colorHex,
                                     isActive: viewModel.filterMode == .group(group.id)
                                 ) {
-                                    viewModel.filterMode = .group(group.id)
+                                    if viewModel.filterMode != .group(group.id) { viewModel.filterMode = .group(group.id) }
                                 }
                             }
                         }
@@ -287,14 +295,14 @@ public struct SidebarView: View {
             Divider().overlay(Color.primary.opacity(0.08))
 
             // Tracked Items List (Grouped Folders or Flat List)
-            if viewModel.filteredItems.isEmpty && (!shouldRenderFolders || isSearching || viewModel.groups.isEmpty) {
+            if visibleItems.isEmpty && (!renderFolders || isSearching || viewModel.groups.isEmpty) {
                 emptyListView
-            } else if shouldRenderFolders {
-                groupedFoldersList
+            } else if renderFolders {
+                groupedFoldersList(items: visibleItems)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 6) {
-                        ForEach(viewModel.filteredItems) { item in
+                        ForEach(visibleItems) { item in
                             sidebarItemRow(item)
                         }
                     }
@@ -310,7 +318,7 @@ public struct SidebarView: View {
                         Text("TRACKED TOTAL")
                             .scaledFont(size: 9.5, weight: .semibold)
                             .foregroundStyle(Color.secondary)
-                        Text("\(viewModel.filteredItems.count) item(s)")
+                        Text("\(visibleItems.count) item(s)")
                             .scaledFont(size: 10.5)
                             .foregroundStyle(Color.secondary.opacity(0.75))
                     }
@@ -582,96 +590,154 @@ public struct SidebarView: View {
 
     // MARK: - Grouped Folders List
 
-    private var groupedFoldersList: some View {
-        let items = viewModel.filteredItems
-        let favoriteItems = items.filter(\.isFavorite)
+    private func groupedFoldersList(items: [TrackedItem]) -> some View {
         let knownGroupIds = Set(viewModel.groups.map(\.id))
-        let ungroupedItems = items.filter { item in
-            if item.isFavorite { return false }
+        var favoriteItems: [TrackedItem] = []
+        var ungroupedItems: [TrackedItem] = []
+        var itemsByGroupId: [Int64: [TrackedItem]] = [:]
+
+        for item in items {
+            if item.isFavorite {
+                favoriteItems.append(item)
+            }
             let memberIds = viewModel.groupMemberships[item.id] ?? []
-            return memberIds.isDisjoint(with: knownGroupIds)
+            var matchedGroup = false
+            for gid in memberIds where knownGroupIds.contains(gid) {
+                itemsByGroupId[gid, default: []].append(item)
+                matchedGroup = true
+            }
+            if !item.isFavorite && !matchedGroup {
+                ungroupedItems.append(item)
+            }
         }
 
+        let searching = isSearching
+
         return ScrollView {
-            LazyVStack(spacing: 8) {
+            LazyVStack(spacing: 6) {
                 // Collapsible Favorites Folder / Drop Target
-                if !isSearching || !favoriteItems.isEmpty {
-                    favoritesFolderSection(favoriteItems)
+                if !searching || !favoriteItems.isEmpty {
+                    favoritesFolderHeader(favoriteItems)
+                    if uiState.isFavoritesExpanded && !favoriteItems.isEmpty {
+                        ForEach(favoriteItems) { item in
+                            sidebarItemRow(item, sourceGroupId: nil)
+                                .padding(.leading, 10)
+                                .id("fav-\(item.id)")
+                        }
+                    }
                 }
 
                 // Collapsible Custom Group Folders
                 ForEach(viewModel.groups) { group in
-                    let groupItems = items.filter { viewModel.groupMemberships[$0.id]?.contains(group.id) == true }
-                    if !isSearching || !groupItems.isEmpty {
-                        groupFolderSection(group, items: groupItems)
+                    let groupItems = itemsByGroupId[group.id] ?? []
+                    if !searching || !groupItems.isEmpty {
+                        let isExpanded = uiState.isGroupExpanded(group.id)
+                        let isTargeted = uiState.targetedGroupId == group.id
+                        let groupColor = Color(hex: group.colorHex)
+
+                        groupFolderHeader(group, items: groupItems, isExpanded: isExpanded, isTargeted: isTargeted, groupColor: groupColor)
+
+                        if isExpanded {
+                            if groupItems.isEmpty {
+                                Text(isTargeted ? "Release to add to \(group.name)" : "Drag items here")
+                                    .scaledFont(size: 10, weight: isTargeted ? .semibold : .regular)
+                                    .foregroundStyle(isTargeted ? groupColor : Color.secondary.opacity(0.75))
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .padding(.vertical, 6)
+                                    .padding(.leading, 10)
+                                    .dropDestination(for: String.self) { dropped, _ in
+                                        handleGroupDrop(dropped, toGroupId: group.id)
+                                    } isTargeted: { targeted in
+                                        if targeted {
+                                            if uiState.targetedGroupId != group.id { uiState.targetedGroupId = group.id }
+                                        } else if uiState.targetedGroupId == group.id {
+                                            uiState.targetedGroupId = nil
+                                        }
+                                    }
+                            } else {
+                                ForEach(groupItems) { item in
+                                    sidebarItemRow(item, sourceGroupId: group.id)
+                                        .padding(.leading, 10)
+                                        .id("grp-\(group.id)-\(item.id)")
+                                }
+                            }
+                        }
                     }
                 }
 
                 // Ungrouped Items Section / Drop Target to remove from group
-                if !ungroupedItems.isEmpty || (!isSearching && !viewModel.groups.isEmpty) {
+                if !ungroupedItems.isEmpty || (!searching && !viewModel.groups.isEmpty) {
                     let isUngroupedTargeted = uiState.isUngroupedDropTargeted
-                    VStack(spacing: 6) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "tray")
-                                .scaledFont(size: 10, weight: .semibold)
-                                .foregroundStyle(isUngroupedTargeted ? accent.primary : Color.secondary)
-                            Text("UNGROUPED")
-                                .scaledFont(size: 9.5, weight: .bold)
-                                .foregroundStyle(isUngroupedTargeted ? accent.primary : Color.secondary)
-                            countBadge(ungroupedItems.count)
-                            Spacer()
-                            if isUngroupedTargeted {
-                                Text("Drop to ungroup")
-                                    .scaledFont(size: 9.5, weight: .semibold)
-                                    .foregroundStyle(accent.primary)
-                            }
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.top, 4)
-
-                        if ungroupedItems.isEmpty {
-                            Text(isUngroupedTargeted ? "Release to remove from group" : "Drop item here to ungroup")
-                                .scaledFont(size: 10, weight: isUngroupedTargeted ? .semibold : .regular)
-                                .foregroundStyle(isUngroupedTargeted ? accent.primary : Color.secondary.opacity(0.70))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .fill(isUngroupedTargeted ? accent.soft : Color.primary.opacity(0.03))
-                                        .allowsHitTesting(false)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .strokeBorder(
-                                            isUngroupedTargeted ? accent.primary : Color.primary.opacity(0.10),
-                                            style: StrokeStyle(lineWidth: isUngroupedTargeted ? 1.4 : 0.75, dash: [4, 3])
-                                        )
-                                        .allowsHitTesting(false)
-                                )
-                        } else {
-                            ForEach(ungroupedItems) { item in
-                                sidebarItemRow(item, sourceGroupId: nil)
-                            }
+                    HStack(spacing: 6) {
+                        Image(systemName: "tray")
+                            .scaledFont(size: 10, weight: .semibold)
+                            .foregroundStyle(isUngroupedTargeted ? accent.primary : Color.secondary)
+                        Text("UNGROUPED")
+                            .scaledFont(size: 9.5, weight: .bold)
+                            .foregroundStyle(isUngroupedTargeted ? accent.primary : Color.secondary)
+                        countBadge(ungroupedItems.count)
+                        Spacer()
+                        if isUngroupedTargeted {
+                            Text("Drop to ungroup")
+                                .scaledFont(size: 9.5, weight: .semibold)
+                                .foregroundStyle(accent.primary)
                         }
                     }
-                    .padding(isUngroupedTargeted && !ungroupedItems.isEmpty ? 4 : 0)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
                     .background(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(isUngroupedTargeted && !ungroupedItems.isEmpty ? accent.soft.opacity(0.55) : Color.clear)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isUngroupedTargeted ? accent.soft.opacity(0.6) : Color.clear)
                             .allowsHitTesting(false)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(
-                                isUngroupedTargeted && !ungroupedItems.isEmpty ? accent.primary : Color.clear,
+                                isUngroupedTargeted ? accent.primary : Color.clear,
                                 style: StrokeStyle(lineWidth: 1.2, dash: [4, 3])
                             )
                             .allowsHitTesting(false)
                     )
+                    .contentShape(Rectangle())
                     .dropDestination(for: String.self) { dropped, _ in
                         handleUngroupedDrop(dropped)
                     } isTargeted: { targeted in
-                        uiState.isUngroupedDropTargeted = targeted
+                        if uiState.isUngroupedDropTargeted != targeted {
+                            uiState.isUngroupedDropTargeted = targeted
+                        }
+                    }
+
+                    if ungroupedItems.isEmpty {
+                        Text(isUngroupedTargeted ? "Release to remove from group" : "Drop item here to ungroup")
+                            .scaledFont(size: 10, weight: isUngroupedTargeted ? .semibold : .regular)
+                            .foregroundStyle(isUngroupedTargeted ? accent.primary : Color.secondary.opacity(0.70))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(isUngroupedTargeted ? accent.soft : Color.primary.opacity(0.03))
+                                    .allowsHitTesting(false)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(
+                                        isUngroupedTargeted ? accent.primary : Color.primary.opacity(0.10),
+                                        style: StrokeStyle(lineWidth: isUngroupedTargeted ? 1.4 : 0.75, dash: [4, 3])
+                                    )
+                                    .allowsHitTesting(false)
+                            )
+                            .dropDestination(for: String.self) { dropped, _ in
+                                handleUngroupedDrop(dropped)
+                            } isTargeted: { targeted in
+                                if uiState.isUngroupedDropTargeted != targeted {
+                                    uiState.isUngroupedDropTargeted = targeted
+                                }
+                            }
+                    } else {
+                        ForEach(ungroupedItems) { item in
+                            sidebarItemRow(item, sourceGroupId: nil)
+                                .id("ung-\(item.id)")
+                        }
                     }
                 }
             }
@@ -679,88 +745,125 @@ public struct SidebarView: View {
         }
     }
 
-    private func favoritesFolderSection(_ favoriteItems: [TrackedItem]) -> some View {
+    private func favoritesFolderHeader(_ favoriteItems: [TrackedItem]) -> some View {
         let isTargeted = uiState.isFavoritesDropTargeted
-        return VStack(spacing: 5) {
-            HStack(spacing: 6) {
-                Image(systemName: uiState.isFavoritesExpanded && !favoriteItems.isEmpty ? "chevron.down" : "chevron.right")
-                    .scaledFont(size: 9, weight: .bold)
+        return HStack(spacing: 6) {
+            Image(systemName: uiState.isFavoritesExpanded && !favoriteItems.isEmpty ? "chevron.down" : "chevron.right")
+                .scaledFont(size: 9, weight: .bold)
+                .foregroundStyle(Color.secondary)
+                .frame(width: 10)
+            Image(systemName: "star.fill")
+                .scaledFont(size: 11)
+                .foregroundStyle(LiquidGlass.appleAmber)
+            Text("Favorites")
+                .scaledFont(size: 11.5, weight: .semibold)
+                .foregroundStyle(Color.primary)
+            countBadge(favoriteItems.count)
+            Spacer()
+            if favoriteItems.isEmpty {
+                Text(isTargeted ? "Drop to star!" : "Drop to favorite")
+                    .scaledFont(size: 9.5, weight: isTargeted ? .semibold : .regular)
+                    .foregroundStyle(isTargeted ? LiquidGlass.appleAmber : Color.secondary)
+            } else {
+                Text(formattedTotal(for: favoriteItems))
+                    .scaledFont(size: 10.5, weight: .semibold, design: .rounded)
                     .foregroundStyle(Color.secondary)
-                    .frame(width: 10)
-                Image(systemName: "star.fill")
-                    .scaledFont(size: 11)
-                    .foregroundStyle(LiquidGlass.appleAmber)
-                Text("Favorites")
-                    .scaledFont(size: 11.5, weight: .semibold)
-                    .foregroundStyle(Color.primary)
-                countBadge(favoriteItems.count)
-                Spacer()
-                if favoriteItems.isEmpty {
-                    Text(isTargeted ? "Drop to star!" : "Drop to favorite")
-                        .scaledFont(size: 9.5, weight: isTargeted ? .semibold : .regular)
-                        .foregroundStyle(isTargeted ? LiquidGlass.appleAmber : Color.secondary)
-                } else {
-                    Text(formattedTotal(for: favoriteItems))
-                        .scaledFont(size: 10.5, weight: .semibold, design: .rounded)
-                        .foregroundStyle(Color.secondary)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(
+                    isTargeted
+                        ? LiquidGlass.appleAmber.opacity(0.22)
+                        : Color.primary.opacity(0.06)
+                )
+                .allowsHitTesting(false)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    isTargeted ? LiquidGlass.appleAmber : Color.primary.opacity(0.10),
+                    style: StrokeStyle(
+                        lineWidth: isTargeted ? 1.4 : 0.75,
+                        dash: favoriteItems.isEmpty && !isTargeted ? [4, 3] : []
+                    )
+                )
+                .allowsHitTesting(false)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !favoriteItems.isEmpty {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    uiState.isFavoritesExpanded.toggle()
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(
-                        isTargeted
-                            ? LiquidGlass.appleAmber.opacity(0.22)
-                            : Color.primary.opacity(0.06)
-                    )
-                    .allowsHitTesting(false)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(
-                        isTargeted ? LiquidGlass.appleAmber : Color.primary.opacity(0.10),
-                        style: StrokeStyle(
-                            lineWidth: isTargeted ? 1.4 : 0.75,
-                            dash: favoriteItems.isEmpty && !isTargeted ? [4, 3] : []
-                        )
-                    )
-                    .allowsHitTesting(false)
-            )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if !favoriteItems.isEmpty {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        uiState.isFavoritesExpanded.toggle()
-                    }
-                }
-            }
-            .dropDestination(for: String.self) { dropped, _ in
-                handleFavoriteDrop(dropped)
-            } isTargeted: { targeted in
+        }
+        .dropDestination(for: String.self) { dropped, _ in
+            handleFavoriteDrop(dropped)
+        } isTargeted: { targeted in
+            if uiState.isFavoritesDropTargeted != targeted {
                 uiState.isFavoritesDropTargeted = targeted
-            }
-
-            if uiState.isFavoritesExpanded && !favoriteItems.isEmpty {
-                VStack(spacing: 5) {
-                    ForEach(favoriteItems) { item in
-                        sidebarItemRow(item, sourceGroupId: nil)
-                    }
-                }
-                .padding(.leading, 10)
             }
         }
     }
 
-    private func groupFolderSection(_ group: ItemGroup, items: [TrackedItem]) -> some View {
-        let isExpanded = uiState.isGroupExpanded(group.id)
-        let isTargeted = uiState.targetedGroupId == group.id
+    private func groupFolderHeader(
+        _ group: ItemGroup,
+        items: [TrackedItem],
+        isExpanded: Bool,
+        isTargeted: Bool,
+        groupColor: Color
+    ) -> some View {
         let isRenaming = uiState.renamingGroupId == group.id
-        let groupColor = Color(hex: group.colorHex)
 
-        return VStack(spacing: 5) {
-            HStack(spacing: 6) {
-                if isRenaming {
+        return HStack(spacing: 6) {
+            if isRenaming {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .scaledFont(size: 9, weight: .bold)
+                    .foregroundStyle(Color.secondary)
+                    .frame(width: 10)
+
+                Circle()
+                    .fill(groupColor)
+                    .frame(width: 8, height: 8)
+
+                TextField("Group name", text: $uiState.renameGroupDraft)
+                    .textFieldStyle(.plain)
+                    .scaledFont(size: 11.5, weight: .semibold)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.primary.opacity(0.12))
+                    )
+                    .focused($focusedRenameGroupId, equals: group.id)
+                    .onSubmit {
+                        commitRename(group)
+                    }
+                Button {
+                    commitRename(group)
+                } label: {
+                    Image(systemName: "checkmark")
+                        .scaledFont(size: 9.5, weight: .bold)
+                        .foregroundStyle(LiquidGlass.appleGreen)
+                        .padding(4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Button {
+                    uiState.cancelRename()
+                } label: {
+                    Image(systemName: "xmark")
+                        .scaledFont(size: 9.5, weight: .bold)
+                        .foregroundStyle(Color.secondary)
+                        .padding(4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                HStack(spacing: 6) {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .scaledFont(size: 9, weight: .bold)
                         .foregroundStyle(Color.secondary)
@@ -770,138 +873,30 @@ public struct SidebarView: View {
                         .fill(groupColor)
                         .frame(width: 8, height: 8)
 
-                    TextField("Group name", text: $uiState.renameGroupDraft)
-                        .textFieldStyle(.plain)
+                    Text(group.name)
                         .scaledFont(size: 11.5, weight: .semibold)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color.primary.opacity(0.12))
-                        )
-                        .focused($focusedRenameGroupId, equals: group.id)
-                        .onSubmit {
-                            commitRename(group)
-                        }
-                    Button {
-                        commitRename(group)
-                    } label: {
-                        Image(systemName: "checkmark")
-                            .scaledFont(size: 9.5, weight: .bold)
-                            .foregroundStyle(LiquidGlass.appleGreen)
-                            .padding(4)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    Button {
-                        uiState.cancelRename()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .scaledFont(size: 9.5, weight: .bold)
-                            .foregroundStyle(Color.secondary)
-                            .padding(4)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    HStack(spacing: 6) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .scaledFont(size: 9, weight: .bold)
-                            .foregroundStyle(Color.secondary)
-                            .frame(width: 10)
-
-                        Circle()
-                            .fill(groupColor)
-                            .frame(width: 8, height: 8)
-
-                        Text(group.name)
-                            .scaledFont(size: 11.5, weight: .semibold)
-                            .foregroundStyle(Color.primary)
-                            .lineLimit(1)
-
-                        countBadge(items.count)
-
-                        if group.excludeFromTotal {
-                            Text("excl")
-                                .scaledFont(size: 8.5, weight: .bold)
-                                .foregroundStyle(LiquidGlass.appleAmber)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(LiquidGlass.appleAmber.opacity(0.18)))
-                        }
-
-                        Spacer(minLength: 4)
-                    }
-                    .contentShape(Rectangle())
-                    .draggable(makeGroupDragPayload(groupId: group.id))
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            uiState.toggleGroupExpanded(group.id)
-                        }
-                    }
-
-                    Button {
-                        viewModel.updateGroup(
-                            group,
-                            name: group.name,
-                            colorHex: group.colorHex,
-                            excludeFromTotal: !group.excludeFromTotal
-                        )
-                    } label: {
-                        Image(systemName: group.excludeFromTotal ? "eye.slash" : "eye")
-                            .scaledFont(size: 10, weight: .medium)
-                            .foregroundStyle(group.excludeFromTotal ? LiquidGlass.appleAmber : Color.secondary.opacity(0.75))
-                            .padding(4)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(group.excludeFromTotal ? "Excluded from bottom total — click to include" : "Included in bottom total — click to exclude")
-
-                    Text(formattedTotal(for: items))
-                        .scaledFont(size: 10.5, weight: .semibold, design: .rounded)
-                        .foregroundStyle(isTargeted ? groupColor : Color.secondary)
+                        .foregroundStyle(Color.primary)
                         .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(isTargeted ? groupColor.opacity(0.22) : Color.primary.opacity(0.06))
-                    .allowsHitTesting(false)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(
-                        isTargeted ? groupColor : Color.primary.opacity(0.10),
-                        lineWidth: isTargeted ? 1.4 : 0.75
-                    )
-                    .allowsHitTesting(false)
-            )
-            .dropDestination(for: String.self) { dropped, _ in
-                handleGroupDrop(dropped, toGroupId: group.id)
-            } isTargeted: { targeted in
-                if targeted {
-                    uiState.targetedGroupId = group.id
-                } else if uiState.targetedGroupId == group.id {
-                    uiState.targetedGroupId = nil
-                }
-            }
-            .contextMenu {
-                Button {
-                    uiState.renamingGroupId = group.id
-                    uiState.renameGroupDraft = group.name
-                    DispatchQueue.main.async {
-                        focusedRenameGroupId = group.id
-                    }
-                } label: {
-                    Label("Rename", systemImage: "pencil")
-                }
 
-                Button {
-                    viewModel.cycleGroupColor(group)
-                } label: {
-                    Label("Cycle Color", systemImage: "paintpalette")
+                    countBadge(items.count)
+
+                    if group.excludeFromTotal {
+                        Text("excl")
+                            .scaledFont(size: 8.5, weight: .bold)
+                            .foregroundStyle(LiquidGlass.appleAmber)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(LiquidGlass.appleAmber.opacity(0.18)))
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+                .draggable(makeGroupDragPayload(groupId: group.id))
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        uiState.toggleGroupExpanded(group.id)
+                    }
                 }
 
                 Button {
@@ -912,56 +907,92 @@ public struct SidebarView: View {
                         excludeFromTotal: !group.excludeFromTotal
                     )
                 } label: {
-                    Label(
-                        group.excludeFromTotal ? "Include in Total" : "Exclude from Total",
-                        systemImage: group.excludeFromTotal ? "plus.circle" : "minus.circle"
-                    )
+                    Image(systemName: group.excludeFromTotal ? "eye.slash" : "eye")
+                        .scaledFont(size: 10, weight: .medium)
+                        .foregroundStyle(group.excludeFromTotal ? LiquidGlass.appleAmber : Color.secondary.opacity(0.75))
+                        .padding(4)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help(group.excludeFromTotal ? "Excluded from bottom total — click to include" : "Included in bottom total — click to exclude")
 
-                Button {
-                    let safe = group.name.replacingOccurrences(of: " ", with: "-")
-                    viewModel.exportJSONBackup(
-                        onlyGroupId: group.id,
-                        suggestedName: "WishPal-\(safe).json"
-                    )
-                } label: {
-                    Label("Export Group JSON", systemImage: "square.and.arrow.up")
+                Text(formattedTotal(for: items))
+                    .scaledFont(size: 10.5, weight: .semibold, design: .rounded)
+                    .foregroundStyle(isTargeted ? groupColor : Color.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isTargeted ? groupColor.opacity(0.22) : Color.primary.opacity(0.06))
+                .allowsHitTesting(false)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    isTargeted ? groupColor : Color.primary.opacity(0.10),
+                    lineWidth: isTargeted ? 1.4 : 0.75
+                )
+                .allowsHitTesting(false)
+        )
+        .dropDestination(for: String.self) { dropped, _ in
+            handleGroupDrop(dropped, toGroupId: group.id)
+        } isTargeted: { targeted in
+            if targeted {
+                if uiState.targetedGroupId != group.id { uiState.targetedGroupId = group.id }
+            } else if uiState.targetedGroupId == group.id {
+                uiState.targetedGroupId = nil
+            }
+        }
+        .contextMenu {
+            Button {
+                uiState.renamingGroupId = group.id
+                uiState.renameGroupDraft = group.name
+                DispatchQueue.main.async {
+                    focusedRenameGroupId = group.id
                 }
-
-                Divider()
-
-                Button(role: .destructive) {
-                    viewModel.deleteGroup(group)
-                } label: {
-                    Label("Delete Group", systemImage: "trash")
-                }
+            } label: {
+                Label("Rename", systemImage: "pencil")
             }
 
-            if isExpanded {
-                if items.isEmpty {
-                    Text(isTargeted ? "Release to add to \(group.name)" : "Drag items here")
-                        .scaledFont(size: 10, weight: isTargeted ? .semibold : .regular)
-                        .foregroundStyle(isTargeted ? groupColor : Color.secondary.opacity(0.75))
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 6)
-                        .padding(.leading, 10)
-                        .dropDestination(for: String.self) { dropped, _ in
-                            handleGroupDrop(dropped, toGroupId: group.id)
-                        } isTargeted: { targeted in
-                            if targeted {
-                                uiState.targetedGroupId = group.id
-                            } else if uiState.targetedGroupId == group.id {
-                                uiState.targetedGroupId = nil
-                            }
-                        }
-                } else {
-                    VStack(spacing: 5) {
-                        ForEach(items) { item in
-                            sidebarItemRow(item, sourceGroupId: group.id)
-                        }
-                    }
-                    .padding(.leading, 10)
-                }
+            Button {
+                viewModel.cycleGroupColor(group)
+            } label: {
+                Label("Cycle Color", systemImage: "paintpalette")
+            }
+
+            Button {
+                viewModel.updateGroup(
+                    group,
+                    name: group.name,
+                    colorHex: group.colorHex,
+                    excludeFromTotal: !group.excludeFromTotal
+                )
+            } label: {
+                Label(
+                    group.excludeFromTotal ? "Include in Total" : "Exclude from Total",
+                    systemImage: group.excludeFromTotal ? "plus.circle" : "minus.circle"
+                )
+            }
+
+            Button {
+                let safe = group.name.replacingOccurrences(of: " ", with: "-")
+                viewModel.exportJSONBackup(
+                    onlyGroupId: group.id,
+                    suggestedName: "WishPal-\(safe).json"
+                )
+            } label: {
+                Label("Export Group JSON", systemImage: "square.and.arrow.up")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                viewModel.deleteGroup(group)
+            } label: {
+                Label("Delete Group", systemImage: "trash")
             }
         }
     }
@@ -1137,27 +1168,98 @@ public struct SidebarView: View {
         let isSelected = viewModel.selectedItemId == item.id
         let isBulkChecked = viewModel.selectedBulkIds.contains(item.id)
         let isDropTarget = uiState.targetedItemId == item.id
+        let isMultiSelect = viewModel.isMultiSelectMode
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 9) {
+        return SidebarItemRowView(
+            item: item,
+            isSelected: isSelected,
+            isMultiSelectMode: isMultiSelect,
+            isBulkChecked: isBulkChecked,
+            isDropTarget: isDropTarget,
+            showPriorityBars: viewModel.viewLayout.showSidebarPriorityBars,
+            showQuickActionsAlways: viewModel.viewLayout.showSidebarItemQuickActions,
+            dragPayload: makeItemDragPayload(itemId: item.id, sourceGroupId: sourceGroupId),
+            onTap: {
                 if viewModel.isMultiSelectMode {
+                    viewModel.toggleBulkSelection(item.id)
+                } else {
+                    viewModel.selectItem(id: item.id)
+                }
+            },
+            onToggleFavorite: { viewModel.toggleFavorite(item) },
+            onToggleMute: { viewModel.toggleMute(item) },
+            onOpenInBrowser: { viewModel.openInBrowser(item.url) },
+            onCopyURL: { viewModel.copyToClipboard(item.url, label: "URL copied") },
+            onRefresh: { viewModel.refreshItem(item) },
+            onDelete: { viewModel.deleteItem(item) },
+            onDropPayloads: { dropped in
+                handleItemRowDrop(dropped, onto: item, targetGroupId: sourceGroupId)
+            },
+            onDropTargetedChanged: { targeted in
+                if targeted {
+                    if uiState.targetedItemId != item.id {
+                        uiState.targetedItemId = item.id
+                    }
+                } else if uiState.targetedItemId == item.id {
+                    uiState.targetedItemId = nil
+                }
+            }
+        )
+    }
+}
+
+private final class SidebarRowHoverState: ObservableObject {
+    @Published var isHovered: Bool = false
+}
+
+private struct SidebarItemRowView: View {
+    let item: TrackedItem
+    let isSelected: Bool
+    let isMultiSelectMode: Bool
+    let isBulkChecked: Bool
+    let isDropTarget: Bool
+    let showPriorityBars: Bool
+    let showQuickActionsAlways: Bool
+    let dragPayload: String
+    let onTap: () -> Void
+    let onToggleFavorite: () -> Void
+    let onToggleMute: () -> Void
+    let onOpenInBrowser: () -> Void
+    let onCopyURL: () -> Void
+    let onRefresh: () -> Void
+    let onDelete: () -> Void
+    let onDropPayloads: ([String]) -> Bool
+    let onDropTargetedChanged: (Bool) -> Void
+
+    @StateObject private var hoverState = SidebarRowHoverState()
+    @Environment(\.accentPalette) private var accent
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static let darkHoverPillFill = Color(hex: "#1C212E").opacity(0.95)
+    private static let lightHoverPillFill = Color.white.opacity(0.96)
+
+    var body: some View {
+        let priorityColor = item.hasPriority ? Color(hex: item.priorityColorHex) : Color.primary
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 9) {
+                if isMultiSelectMode {
                     Image(systemName: isBulkChecked ? "checkmark.circle.fill" : "circle")
                         .scaledFont(size: 15)
                         .foregroundStyle(isBulkChecked ? accent.primary : Color.secondary)
                 }
 
-                // Thumbnail
-                AsyncImage(url: item.imageUrl.flatMap(URL.init(string:))) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        Image(systemName: item.category.sfSymbol)
-                            .scaledFont(size: 15)
-                            .foregroundStyle(Color.secondary)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.primary.opacity(0.06))
-                    }
+                // Downsampled & memory-cached thumbnail
+                CachedProductImage(
+                    urlString: item.imageUrl,
+                    maxPixelSize: 80,
+                    contentMode: .fill
+                ) {
+                    Image(systemName: item.category.sfSymbol)
+                        .scaledFont(size: 15)
+                        .foregroundStyle(Color.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.primary.opacity(0.06))
                 }
                 .frame(width: 40, height: 40)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -1217,11 +1319,11 @@ public struct SidebarView: View {
                             .foregroundStyle(Color.secondary.opacity(0.75))
                             .lineLimit(1)
                         Spacer()
-                        if viewModel.viewLayout.showSidebarPriorityBars && item.hasPriority {
+                        if showPriorityBars && item.hasPriority {
                             HStack(spacing: 1.5) {
                                 ForEach(1...5, id: \.self) { level in
                                     RoundedRectangle(cornerRadius: 1)
-                                        .fill(level <= item.priority ? Color(hex: item.priorityColorHex) : Color.primary.opacity(0.16))
+                                        .fill(level <= item.priority ? priorityColor : Color.primary.opacity(0.16))
                                         .frame(width: 3, height: CGFloat(5 + level))
                                 }
                             }
@@ -1230,75 +1332,19 @@ public struct SidebarView: View {
                 }
             }
             .contentShape(Rectangle())
-            .draggable(makeItemDragPayload(itemId: item.id, sourceGroupId: sourceGroupId))
-            .onTapGesture {
-                if viewModel.isMultiSelectMode {
-                    viewModel.toggleBulkSelection(item.id)
-                } else {
-                    viewModel.selectedItemId = item.id
-                }
-            }
+            .draggable(dragPayload)
+            .onTapGesture(perform: onTap)
 
-            if !viewModel.isMultiSelectMode && (viewModel.viewLayout.showSidebarItemQuickActions || uiState.hoveredItemId == item.id) {
-                HStack(spacing: 6) {
-                    Button {
-                        viewModel.toggleFavorite(item)
-                    } label: {
-                        Image(systemName: item.isFavorite ? "star.fill" : "star")
-                            .scaledFont(size: 10.5)
-                            .foregroundStyle(item.isFavorite ? LiquidGlass.appleAmber : Color.secondary)
-                            .frame(width: 22, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(item.isFavorite ? "Remove favorite" : "Add to favorites")
-
-                    Button {
-                        viewModel.openInBrowser(item.url)
-                    } label: {
-                        Image(systemName: "arrow.up.right.square")
-                            .scaledFont(size: 10.5)
-                            .foregroundStyle(Color.secondary)
-                            .frame(width: 22, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Open in store")
-
-                    Button {
-                        viewModel.refreshItem(item)
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .scaledFont(size: 10.5)
-                            .foregroundStyle(Color.secondary)
-                            .frame(width: 22, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Refresh price")
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        viewModel.deleteItem(item)
-                    } label: {
-                        Image(systemName: "trash")
-                            .scaledFont(size: 10.5)
-                            .foregroundStyle(LiquidGlass.appleRed)
-                            .frame(width: 24, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Delete \(item.title)")
-                }
-                .padding(.top, 1)
-                .padding(.leading, 49)
+            if !isMultiSelectMode && showQuickActionsAlways {
+                quickActionButtonsRow
+                    .padding(.top, 1)
+                    .padding(.leading, 49)
             }
         }
         .padding(8)
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(isSelected ? accent.soft : Color.primary.opacity(0.04))
+                .fill(isSelected ? accent.soft : (hoverState.isHovered ? Color.primary.opacity(0.065) : Color.primary.opacity(0.04)))
                 .allowsHitTesting(false)
         )
         .overlay(
@@ -1331,31 +1377,135 @@ public struct SidebarView: View {
                     .allowsHitTesting(false)
             }
         }
-        .dropDestination(for: String.self) { dropped, _ in
-            handleItemRowDrop(dropped, onto: item, targetGroupId: sourceGroupId)
-        } isTargeted: { targeted in
-            if targeted {
-                uiState.targetedItemId = item.id
-            } else if uiState.targetedItemId == item.id {
-                uiState.targetedItemId = nil
+        .overlay(alignment: .bottomTrailing) {
+            if !isMultiSelectMode && !showQuickActionsAlways && hoverState.isHovered {
+                hoverQuickActionsPill
+                    .padding(.trailing, 6)
+                    .padding(.bottom, 5)
             }
         }
+        .dropDestination(for: String.self) { dropped, _ in
+            onDropPayloads(dropped)
+        } isTargeted: { targeted in
+            onDropTargetedChanged(targeted)
+        }
         .onHover { hovering in
-            if hovering {
-                uiState.hoveredItemId = item.id
-            } else if uiState.hoveredItemId == item.id {
-                uiState.hoveredItemId = nil
+            if hoverState.isHovered != hovering {
+                hoverState.isHovered = hovering
             }
         }
         .contextMenu {
-            Button("Open in Browser") { viewModel.openInBrowser(item.url) }
-            Button("Copy URL") { viewModel.copyToClipboard(item.url, label: "URL copied") }
-            Button("Refresh Price") { viewModel.refreshItem(item) }
+            Button("Open in Browser", action: onOpenInBrowser)
+            Button("Copy URL", action: onCopyURL)
+            Button("Refresh Price", action: onRefresh)
             Divider()
-            Button(item.isFavorite ? "Remove Favorite" : "Add to Favorites") { viewModel.toggleFavorite(item) }
-            Button(item.isMuted ? "Unmute Alerts" : "Mute Alerts") { viewModel.toggleMute(item) }
+            Button(item.isFavorite ? "Remove Favorite" : "Add to Favorites", action: onToggleFavorite)
+            Button(item.isMuted ? "Unmute Alerts" : "Mute Alerts", action: onToggleMute)
             Divider()
-            Button("Delete", role: .destructive) { viewModel.deleteItem(item) }
+            Button("Delete", role: .destructive, action: onDelete)
         }
+    }
+
+    private var quickActionButtonsRow: some View {
+        HStack(spacing: 6) {
+            Button(action: onToggleFavorite) {
+                Image(systemName: item.isFavorite ? "star.fill" : "star")
+                    .scaledFont(size: 10.5)
+                    .foregroundStyle(item.isFavorite ? LiquidGlass.appleAmber : Color.secondary)
+                    .frame(width: 22, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(item.isFavorite ? "Remove favorite" : "Add to favorites")
+
+            Button(action: onOpenInBrowser) {
+                Image(systemName: "arrow.up.right.square")
+                    .scaledFont(size: 10.5)
+                    .foregroundStyle(Color.secondary)
+                    .frame(width: 22, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open in store")
+
+            Button(action: onRefresh) {
+                Image(systemName: "arrow.clockwise")
+                    .scaledFont(size: 10.5)
+                    .foregroundStyle(Color.secondary)
+                    .frame(width: 22, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Refresh price")
+
+            Spacer(minLength: 4)
+
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+                    .scaledFont(size: 10.5)
+                    .foregroundStyle(LiquidGlass.appleRed)
+                    .frame(width: 24, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Delete \(item.title)")
+        }
+    }
+
+    private var hoverQuickActionsPill: some View {
+        HStack(spacing: 2) {
+            Button(action: onToggleFavorite) {
+                Image(systemName: item.isFavorite ? "star.fill" : "star")
+                    .scaledFont(size: 10)
+                    .foregroundStyle(item.isFavorite ? LiquidGlass.appleAmber : Color.secondary)
+                    .frame(width: 20, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(item.isFavorite ? "Remove favorite" : "Add to favorites")
+
+            Button(action: onOpenInBrowser) {
+                Image(systemName: "arrow.up.right.square")
+                    .scaledFont(size: 10)
+                    .foregroundStyle(Color.secondary)
+                    .frame(width: 20, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open in store")
+
+            Button(action: onRefresh) {
+                Image(systemName: "arrow.clockwise")
+                    .scaledFont(size: 10)
+                    .foregroundStyle(Color.secondary)
+                    .frame(width: 20, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Refresh price")
+
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+                    .scaledFont(size: 10)
+                    .foregroundStyle(LiquidGlass.appleRed)
+                    .frame(width: 20, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Delete \(item.title)")
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(
+            Capsule()
+                .fill(colorScheme == .dark ? Self.darkHoverPillFill : Self.lightHoverPillFill)
+                .allowsHitTesting(false)
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(LiquidGlass.adaptiveBorder(for: colorScheme), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 4, y: 1.5)
     }
 }

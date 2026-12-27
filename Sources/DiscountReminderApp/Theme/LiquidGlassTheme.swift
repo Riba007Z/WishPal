@@ -8,18 +8,26 @@ public struct VisualEffectBackdrop: NSViewRepresentable {
     public var material: NSVisualEffectView.Material
     public var blendingMode: NSVisualEffectView.BlendingMode
     public var state: NSVisualEffectView.State
-    public var appearance: NSAppearance?
+    public var theme: AppThemePreference
 
     public init(
         material: NSVisualEffectView.Material = .windowBackground,
         blendingMode: NSVisualEffectView.BlendingMode = .behindWindow,
-        state: NSVisualEffectView.State = .active,
-        appearance: NSAppearance? = nil
+        state: NSVisualEffectView.State = .followsWindowActiveState,
+        theme: AppThemePreference = .system
     ) {
         self.material = material
         self.blendingMode = blendingMode
         self.state = state
-        self.appearance = appearance
+        self.theme = theme
+    }
+
+    private func targetAppearanceName() -> NSAppearance.Name? {
+        switch theme {
+        case .dark: return .darkAqua
+        case .light: return .aqua
+        case .system: return nil
+        }
     }
 
     public func makeNSView(context: Context) -> NSVisualEffectView {
@@ -27,22 +35,33 @@ public struct VisualEffectBackdrop: NSViewRepresentable {
         view.material = material
         view.blendingMode = blendingMode
         view.state = state
-        view.appearance = appearance
+        if let name = targetAppearanceName() {
+            view.appearance = NSAppearance(named: name)
+        } else {
+            view.appearance = nil
+        }
         view.isEmphasized = true
         return view
     }
 
     public func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-        nsView.state = state
-        if nsView.appearance?.name != appearance?.name {
-            nsView.appearance = appearance
+        if nsView.material != material {
+            nsView.material = material
+        }
+        if nsView.blendingMode != blendingMode {
+            nsView.blendingMode = blendingMode
+        }
+        if nsView.state != state {
+            nsView.state = state
+        }
+        let targetName = targetAppearanceName()
+        if nsView.appearance?.name != targetName {
+            nsView.appearance = targetName.flatMap { NSAppearance(named: $0) }
         }
     }
 }
 
-// MARK: - Exact NSWindow Accessor
+// MARK: - Exact NSWindow Accessor (Deduplicated)
 
 public struct WindowAccessor: NSViewRepresentable {
     public let onResolve: (NSWindow) -> Void
@@ -51,34 +70,68 @@ public struct WindowAccessor: NSViewRepresentable {
         self.onResolve = onResolve
     }
 
+    public func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     public func makeNSView(context: Context) -> NSView {
         let view = NSView()
-        DispatchQueue.main.async {
-            if let window = view.window {
-                onResolve(window)
-            }
-        }
+        resolveIfNeeded(view, coordinator: context.coordinator)
         return view
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            if let window = nsView.window {
-                onResolve(window)
+        resolveIfNeeded(nsView, coordinator: context.coordinator)
+    }
+
+    private func resolveIfNeeded(_ view: NSView, coordinator: Coordinator) {
+        if let window = view.window {
+            guard coordinator.lastResolvedWindow !== window else { return }
+            coordinator.lastResolvedWindow = window
+            let callback = onResolve
+            DispatchQueue.main.async {
+                callback(window)
             }
+            return
         }
+        guard !coordinator.pendingAsyncResolve else { return }
+        coordinator.pendingAsyncResolve = true
+        let callback = onResolve
+        DispatchQueue.main.async { [weak view, weak coordinator] in
+            coordinator?.pendingAsyncResolve = false
+            guard let window = view?.window, coordinator?.lastResolvedWindow !== window else { return }
+            coordinator?.lastResolvedWindow = window
+            callback(window)
+        }
+    }
+
+    public final class Coordinator {
+        weak var lastResolvedWindow: NSWindow?
+        var pendingAsyncResolve: Bool = false
     }
 }
 
-// MARK: - Color Hex Helper
+// MARK: - Fast Zero-Allocation Color Hex Helper
 
 public extension Color {
     init(hex: String) {
-        var cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.hasPrefix("#") { cleaned.removeFirst() }
         var rgb: UInt64 = 0
-        Scanner(string: cleaned).scanHexInt64(&rgb)
-        if cleaned.count == 8 {
+        var digits = 0
+        for byte in hex.utf8 {
+            let val: UInt64
+            if byte >= 48 && byte <= 57 { // '0'...'9'
+                val = UInt64(byte - 48)
+            } else if byte >= 65 && byte <= 70 { // 'A'...'F'
+                val = UInt64(byte - 55)
+            } else if byte >= 97 && byte <= 102 { // 'a'...'f'
+                val = UInt64(byte - 87)
+            } else {
+                continue
+            }
+            rgb = (rgb << 4) | val
+            digits += 1
+        }
+        if digits == 8 {
             let a = Double((rgb & 0xFF000000) >> 24) / 255.0
             let r = Double((rgb & 0x00FF0000) >> 16) / 255.0
             let g = Double((rgb & 0x0000FF00) >> 8) / 255.0
@@ -86,8 +139,8 @@ public extension Color {
             self.init(.sRGB, red: r, green: g, blue: b, opacity: a)
         } else {
             let r = Double((rgb & 0xFF0000) >> 16) / 255.0
-            let g = Double((rgb & 0x0000FF00) >> 8) / 255.0
-            let b = Double(rgb & 0x000000FF) / 255.0
+            let g = Double((rgb & 0x00FF00) >> 8) / 255.0
+            let b = Double(rgb & 0x0000FF) / 255.0
             self.init(.sRGB, red: r, green: g, blue: b, opacity: 1.0)
         }
     }
@@ -113,19 +166,18 @@ public enum LiquidGlass {
         endPoint: .bottomTrailing
     )
 
+    public static let lightSpecularBorder = LinearGradient(
+        colors: [
+            Color.black.opacity(0.12),
+            Color.black.opacity(0.06),
+            Color.black.opacity(0.10)
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
     public static func adaptiveBorder(for colorScheme: ColorScheme) -> LinearGradient {
-        if colorScheme == .dark {
-            return specularBorder
-        }
-        return LinearGradient(
-            colors: [
-                Color.black.opacity(0.12),
-                Color.black.opacity(0.06),
-                Color.black.opacity(0.10)
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+        colorScheme == .dark ? specularBorder : lightSpecularBorder
     }
 
     public static func adaptiveDivider(for colorScheme: ColorScheme) -> Color {
@@ -142,19 +194,18 @@ public enum LiquidGlass {
         endPoint: .bottomTrailing
     )
 
+    public static let lightWindowSheen = LinearGradient(
+        colors: [
+            Color.white.opacity(0.45),
+            Color.clear,
+            appleBlue.opacity(0.04)
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
     public static func adaptiveWindowSheen(for colorScheme: ColorScheme) -> LinearGradient {
-        if colorScheme == .dark {
-            return windowSheen
-        }
-        return LinearGradient(
-            colors: [
-                Color.white.opacity(0.45),
-                Color.clear,
-                appleBlue.opacity(0.04)
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+        colorScheme == .dark ? windowSheen : lightWindowSheen
     }
 }
 

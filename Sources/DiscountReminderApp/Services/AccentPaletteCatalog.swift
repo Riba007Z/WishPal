@@ -2,7 +2,7 @@ import AppKit
 import DiscountReminderCore
 import SwiftUI
 
-public struct AccentPaletteInfo: Identifiable, Sendable {
+public struct AccentPaletteInfo: Identifiable, Equatable, Sendable {
     public var id: String { palette.rawValue }
     public let palette: AccentPalette
     public let name: String
@@ -11,6 +11,11 @@ public struct AccentPaletteInfo: Identifiable, Sendable {
     public let secondaryHex: String
     public let softHex: String
     public let buttonForegroundHex: String
+
+    public let primary: Color
+    public let secondary: Color
+    public let soft: Color
+    public let buttonForeground: Color
 
     public init(
         palette: AccentPalette,
@@ -28,12 +33,12 @@ public struct AccentPaletteInfo: Identifiable, Sendable {
         self.secondaryHex = secondaryHex
         self.softHex = softHex
         self.buttonForegroundHex = buttonForegroundHex
-    }
 
-    public var primary: Color { Color(hex: primaryHex) }
-    public var secondary: Color { Color(hex: secondaryHex) }
-    public var soft: Color { Color(hex: softHex) }
-    public var buttonForeground: Color { Color(hex: buttonForegroundHex) }
+        self.primary = Color(hex: primaryHex)
+        self.secondary = Color(hex: secondaryHex)
+        self.soft = Color(hex: softHex)
+        self.buttonForeground = Color(hex: buttonForegroundHex)
+    }
 
     public var headerGlow: LinearGradient {
         LinearGradient(
@@ -46,6 +51,10 @@ public struct AccentPaletteInfo: Identifiable, Sendable {
             endPoint: .bottomTrailing
         )
     }
+
+    public static func == (lhs: AccentPaletteInfo, rhs: AccentPaletteInfo) -> Bool {
+        lhs.palette == rhs.palette
+    }
 }
 
 private final class LogoImageCache: @unchecked Sendable {
@@ -53,6 +62,7 @@ private final class LogoImageCache: @unchecked Sendable {
 
     private let lock = NSLock()
     private var images: [String: NSImage] = [:]
+    private var menuBarImages: [String: NSImage] = [:]
     private var missingKeys: Set<String> = []
 
     func image(forAssetKey assetKey: String, loader: () -> NSImage?) -> NSImage? {
@@ -77,6 +87,27 @@ private final class LogoImageCache: @unchecked Sendable {
         }
         lock.unlock()
         return loaded
+    }
+
+    func menuBarImage(forAssetKey assetKey: String, loader: () -> NSImage?) -> NSImage? {
+        lock.lock()
+        if let cached = menuBarImages[assetKey] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let source = image(forAssetKey: assetKey, loader: loader) else {
+            return nil
+        }
+        let sized = (source.copy() as? NSImage) ?? source
+        sized.isTemplate = false
+        sized.size = NSSize(width: 18, height: 18)
+
+        lock.lock()
+        menuBarImages[assetKey] = sized
+        lock.unlock()
+        return sized
     }
 }
 
@@ -158,13 +189,27 @@ public enum AccentPaletteCatalog {
         )
     ]
 
+    private static let byPalette: [AccentPalette: AccentPaletteInfo] = Dictionary(
+        uniqueKeysWithValues: all.map { ($0.palette, $0) }
+    )
+
     public static func get(_ palette: AccentPalette) -> AccentPaletteInfo {
-        all.first(where: { $0.palette == palette }) ?? all[0]
+        byPalette[palette] ?? all[0]
     }
 
     public static func logoImage(for palette: AccentPalette) -> NSImage? {
         let assetKey = get(palette).assetKey
         return LogoImageCache.shared.image(forAssetKey: assetKey) {
+            guard let url = resolveThemePNGURL(assetKey: assetKey) else {
+                return nil
+            }
+            return NSImage(contentsOf: url)
+        }
+    }
+
+    public static func menuBarLogoImage(for palette: AccentPalette) -> NSImage? {
+        let assetKey = get(palette).assetKey
+        return LogoImageCache.shared.menuBarImage(forAssetKey: assetKey) {
             guard let url = resolveThemePNGURL(assetKey: assetKey) else {
                 return nil
             }

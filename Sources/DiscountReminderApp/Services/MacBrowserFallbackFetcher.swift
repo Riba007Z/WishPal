@@ -71,6 +71,7 @@ private final class HiddenBrowserFetchSession: NSObject, WKNavigationDelegate {
 
                 let config = WKWebViewConfiguration()
                 config.websiteDataStore = .nonPersistent()
+                config.mediaTypesRequiringUserActionForPlayback = .all
 
                 let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 900), configuration: config)
                 view.navigationDelegate = self
@@ -190,7 +191,6 @@ private final class HiddenBrowserFetchSession: NSObject, WKNavigationDelegate {
             view.navigationDelegate = nil
             view.uiDelegate = nil
             view.configuration.userContentController.removeAllUserScripts()
-            view.loadHTMLString("", baseURL: nil)
         }
         webView = nil
 
@@ -202,21 +202,15 @@ private final class HiddenBrowserFetchSession: NSObject, WKNavigationDelegate {
     private static let extractionScript = """
     (function() {
       const pageTitle = String(document.title || '');
-      const html = (document.documentElement && document.documentElement.outerHTML) ? String(document.documentElement.outerHTML) : '';
       const lowerTitle = pageTitle.toLowerCase();
-      const lowerHtml = html.toLowerCase();
-      const markers = [
-        'just a moment',
-        'attention required',
-        'robot check',
-        'cf-turnstile',
-        'validatecaptcha',
-        'captchacharacters'
-      ];
-      for (const marker of markers) {
-        if (lowerTitle.includes(marker) || lowerHtml.includes(marker)) {
+      const titleMarkers = ['just a moment', 'attention required', 'robot check', 'verify you are human'];
+      for (const marker of titleMarkers) {
+        if (lowerTitle.includes(marker)) {
           return { blocked: true };
         }
+      }
+      if (document.querySelector('form[action*="validateCaptcha"], #captchacharacters, .cf-turnstile, iframe[src*="challenges.cloudflare.com"]')) {
+        return { blocked: true };
       }
 
       const parseCents = (raw) => {

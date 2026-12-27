@@ -26,27 +26,86 @@ public enum CurrencyFormatter {
         return (_eurToUsd, _eurToGbp)
     }
 
+    private static let formatterLock = NSLock()
+
+    private static let usdFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .currency
+        f.locale = Locale(identifier: "en_US")
+        f.currencyCode = "USD"
+        f.minimumFractionDigits = 2
+        f.maximumFractionDigits = 2
+        return f
+    }()
+
+    private static let gbpFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .currency
+        f.locale = Locale(identifier: "en_GB")
+        f.currencyCode = "GBP"
+        f.minimumFractionDigits = 2
+        f.maximumFractionDigits = 2
+        return f
+    }()
+
+    private static let eurFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .currency
+        f.locale = Locale(identifier: "de_DE")
+        f.currencyCode = "EUR"
+        f.minimumFractionDigits = 2
+        f.maximumFractionDigits = 2
+        return f
+    }()
+
+    private static let jpyFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.maximumFractionDigits = 0
+        f.locale = Locale(identifier: "en_US")
+        return f
+    }()
+
+    private static let plainDecimalFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.locale = Locale(identifier: "en_US")
+        f.minimumFractionDigits = 2
+        f.maximumFractionDigits = 2
+        return f
+    }()
+
+    private static func normalizeCode(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "EUR" }
+        // Fast path for already-normalized 3-letter uppercase codes
+        if raw.count == 3 {
+            switch raw {
+            case "EUR", "USD", "GBP", "CAD", "AUD", "PLN", "SEK", "JPY":
+                return raw
+            default:
+                break
+            }
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "EUR" : trimmed.uppercased()
+    }
+
     public static func formatCents(_ cents: Int?, currency: String? = "EUR") -> String {
         guard let cents else { return "—" }
         let amount = Double(cents) / 100.0
-        let code = (currency ?? "EUR").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .currency
+        let code = normalizeCode(currency)
 
         switch code {
         case "USD":
-            formatter.locale = Locale(identifier: "en_US")
-            formatter.currencyCode = "USD"
-            formatter.minimumFractionDigits = 2
-            formatter.maximumFractionDigits = 2
-            return formatter.string(from: NSNumber(value: amount)) ?? String(format: "$%.2f", amount)
+            formatterLock.lock()
+            let formatted = usdFormatter.string(from: NSNumber(value: amount))
+            formatterLock.unlock()
+            return formatted ?? String(format: "$%.2f", amount)
         case "GBP":
-            formatter.locale = Locale(identifier: "en_GB")
-            formatter.currencyCode = "GBP"
-            formatter.minimumFractionDigits = 2
-            formatter.maximumFractionDigits = 2
-            return formatter.string(from: NSNumber(value: amount)) ?? String(format: "£%.2f", amount)
+            formatterLock.lock()
+            let formatted = gbpFormatter.string(from: NSNumber(value: amount))
+            formatterLock.unlock()
+            return formatted ?? String(format: "£%.2f", amount)
         case "CAD":
             return String(format: "CA$%.2f", amount)
         case "AUD":
@@ -57,32 +116,26 @@ public enum CurrencyFormatter {
             return formatPlain(amount, suffix: " kr")
         case "JPY":
             let rounded = Int(amount.rounded())
-            let nf = NumberFormatter()
-            nf.numberStyle = .decimal
-            nf.maximumFractionDigits = 0
-            nf.locale = Locale(identifier: "en_US")
-            return "¥" + (nf.string(from: NSNumber(value: rounded)) ?? "\(rounded)")
+            formatterLock.lock()
+            let formatted = jpyFormatter.string(from: NSNumber(value: rounded))
+            formatterLock.unlock()
+            return "¥" + (formatted ?? "\(rounded)")
         default:
-            formatter.locale = Locale(identifier: "de_DE")
-            formatter.currencyCode = "EUR"
-            formatter.minimumFractionDigits = 2
-            formatter.maximumFractionDigits = 2
-            return formatter.string(from: NSNumber(value: amount)) ?? String(format: "%.2f €", amount)
+            formatterLock.lock()
+            let formatted = eurFormatter.string(from: NSNumber(value: amount))
+            formatterLock.unlock()
+            return formatted ?? String(format: "%.2f €", amount)
         }
     }
 
     private static func formatPlain(_ amount: Double, suffix: String) -> String {
-        let nf = NumberFormatter()
-        nf.numberStyle = .decimal
-        nf.locale = Locale(identifier: "en_US")
-        nf.minimumFractionDigits = 2
-        nf.maximumFractionDigits = 2
-        return (nf.string(from: NSNumber(value: amount)) ?? String(format: "%.2f", amount)) + suffix
+        formatterLock.lock()
+        let formatted = plainDecimalFormatter.string(from: NSNumber(value: amount))
+        formatterLock.unlock()
+        return (formatted ?? String(format: "%.2f", amount)) + suffix
     }
 
-    public static func toApproxEurCents(_ cents: Int, currency: String?) -> Int {
-        let rates = currentRates()
-        let code = (currency ?? "EUR").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    private static func toApproxEurCents(_ cents: Int, normalizedCode code: String, rates: (eurToUsd: Double, eurToGbp: Double)) -> Int {
         let factor: Double
         switch code {
         case "USD": factor = 1.0 / rates.eurToUsd
@@ -97,18 +150,18 @@ public enum CurrencyFormatter {
         return Int((Double(cents) * factor).rounded())
     }
 
-    public static func convertCents(_ cents: Int, from fromCurrency: String?, to toCurrency: String?) -> Int {
-        let from = (fromCurrency?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? fromCurrency!.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            : "EUR"
-        let to = (toCurrency?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? toCurrency!.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            : "EUR"
+    public static func toApproxEurCents(_ cents: Int, currency: String?) -> Int {
+        let rates = currentRates()
+        return toApproxEurCents(cents, normalizedCode: normalizeCode(currency), rates: rates)
+    }
 
+    public static func convertCents(_ cents: Int, from fromCurrency: String?, to toCurrency: String?) -> Int {
+        let from = normalizeCode(fromCurrency)
+        let to = normalizeCode(toCurrency)
         if from == to { return cents }
 
         let rates = currentRates()
-        let eurCents = toApproxEurCents(cents, currency: from)
+        let eurCents = toApproxEurCents(cents, normalizedCode: from, rates: rates)
         switch to {
         case "USD": return Int((Double(eurCents) * rates.eurToUsd).rounded())
         case "GBP": return Int((Double(eurCents) * rates.eurToGbp).rounded())

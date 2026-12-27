@@ -11,7 +11,8 @@ private final class ChartInteractionState: ObservableObject {
         case panning
     }
 
-    @Published var selectedDate: Date?
+    /// Snapped primary point ID currently under the cursor (only changes when moving across discrete data points).
+    @Published var hoveredPointId: String?
     @Published var zoomFactor: Double = 1.0
     @Published var panOffsetX: TimeInterval = 0
     @Published var isHoveredChart: Bool = false
@@ -32,7 +33,7 @@ private final class ChartInteractionState: ObservableObject {
     var panStartOffsetX: TimeInterval = 0
     var panStartXSpan: TimeInterval = 0
 
-    // Bottom-edge height resize state
+    // Bottom-edge height resize state (stored in unscaled points matching settings.chartHeight)
     @Published var liveChartHeight: CGFloat?
     @Published var isHoveringResizeHandle: Bool = false
     var resizeStartHeight: CGFloat = 220
@@ -45,29 +46,29 @@ private final class ChartInteractionState: ObservableObject {
     @Published var isAddingSource: Bool = false
 
     func resetForItemChange() {
-        selectedDate = nil
-        zoomFactor = 1.0
-        panOffsetX = 0
-        isPlacingAlert = false
-        hoverPriceCents = nil
-        isHoveringTargetLine = false
-        isHoveringTargetClearButton = false
-        targetLineCanvasY = nil
-        draggingTargetPriceCents = nil
+        if hoveredPointId != nil { hoveredPointId = nil }
+        if zoomFactor != 1.0 { zoomFactor = 1.0 }
+        if panOffsetX != 0 { panOffsetX = 0 }
+        if isPlacingAlert { isPlacingAlert = false }
+        if hoverPriceCents != nil { hoverPriceCents = nil }
+        if isHoveringTargetLine { isHoveringTargetLine = false }
+        if isHoveringTargetClearButton { isHoveringTargetClearButton = false }
+        if targetLineCanvasY != nil { targetLineCanvasY = nil }
+        if draggingTargetPriceCents != nil { draggingTargetPriceCents = nil }
         dragMode = .none
         frozenDragYDomain = nil
         panStartOffsetX = 0
         panStartXSpan = 0
-        hiddenSourceIds.removeAll()
-        hoveredSourceId = nil
-        isAddSourceOpen = false
-        newSourceURL = ""
-        isAddingSource = false
+        if !hiddenSourceIds.isEmpty { hiddenSourceIds.removeAll() }
+        if hoveredSourceId != nil { hoveredSourceId = nil }
+        if isAddSourceOpen { isAddSourceOpen = false }
+        if !newSourceURL.isEmpty { newSourceURL = "" }
+        if isAddingSource { isAddingSource = false }
     }
 
     func resetZoomAndPan() {
-        zoomFactor = 1.0
-        panOffsetX = 0
+        if zoomFactor != 1.0 { zoomFactor = 1.0 }
+        if panOffsetX != 0 { panOffsetX = 0 }
         panStartOffsetX = 0
         panStartXSpan = 0
     }
@@ -177,15 +178,27 @@ private struct LegendFlowLayout: Layout {
     var horizontalSpacing: CGFloat = 8
     var verticalSpacing: CGFloat = 6
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    typealias Cache = [CGSize]
+
+    func makeCache(subviews: Subviews) -> [CGSize] {
+        subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    func updateCache(_ cache: inout [CGSize], subviews: Subviews) {
+        cache = subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
+        if cache.count != subviews.count {
+            cache = subviews.map { $0.sizeThatFits(.unspecified) }
+        }
         let maxWidth = proposal.width ?? .greatestFiniteMagnitude
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var rowHeight: CGFloat = 0
         var usedWidth: CGFloat = 0
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+        for size in cache {
             if currentX > 0 && currentX + size.width > maxWidth {
                 currentX = 0
                 currentY += rowHeight + verticalSpacing
@@ -199,13 +212,16 @@ private struct LegendFlowLayout: Layout {
         return CGSize(width: usedWidth, height: currentY + rowHeight)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
+        if cache.count != subviews.count {
+            cache = subviews.map { $0.sizeThatFits(.unspecified) }
+        }
         var currentX = bounds.minX
         var currentY = bounds.minY
         var rowHeight: CGFloat = 0
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+        for (index, subview) in subviews.enumerated() {
+            let size = cache[index]
             if currentX > bounds.minX && currentX + size.width > bounds.maxX {
                 currentX = bounds.minX
                 currentY += rowHeight + verticalSpacing
@@ -221,6 +237,74 @@ private struct LegendFlowLayout: Layout {
     }
 }
 
+/// Places [titleGroup] on the left and [controlsGroup] on the right in a single row when they fit,
+/// or stacks them vertically when narrow — evaluating each child only once (unlike `ViewThatFits`).
+private struct SplitOrStackHeaderLayout: Layout {
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 6
+
+    typealias Cache = [CGSize]
+
+    func makeCache(subviews: Subviews) -> [CGSize] {
+        subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    func updateCache(_ cache: inout [CGSize], subviews: Subviews) {
+        cache = subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
+        if cache.count != subviews.count {
+            cache = subviews.map { $0.sizeThatFits(.unspecified) }
+        }
+        guard cache.count == 2 else {
+            let first = cache.first ?? .zero
+            return CGSize(width: proposal.width ?? first.width, height: first.height)
+        }
+        let left = cache[0]
+        let right = cache[1]
+        let availableWidth = proposal.width ?? (left.width + horizontalSpacing + right.width)
+        if left.width + horizontalSpacing + right.width <= availableWidth {
+            return CGSize(width: availableWidth, height: max(left.height, right.height))
+        }
+        return CGSize(width: availableWidth, height: left.height + verticalSpacing + right.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
+        if cache.count != subviews.count {
+            cache = subviews.map { $0.sizeThatFits(.unspecified) }
+        }
+        guard subviews.count == 2 else {
+            for (index, subview) in subviews.enumerated() {
+                subview.place(at: bounds.origin, proposal: ProposedViewSize(cache[index]))
+            }
+            return
+        }
+        let left = cache[0]
+        let right = cache[1]
+        if left.width + horizontalSpacing + right.width <= bounds.width {
+            let rowHeight = max(left.height, right.height)
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + (rowHeight - left.height) * 0.5),
+                proposal: ProposedViewSize(left)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.maxX - right.width, y: bounds.minY + (rowHeight - right.height) * 0.5),
+                proposal: ProposedViewSize(right)
+            )
+        } else {
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                proposal: ProposedViewSize(width: min(left.width, bounds.width), height: left.height)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + left.height + verticalSpacing),
+                proposal: ProposedViewSize(width: min(right.width, bounds.width), height: right.height)
+            )
+        }
+    }
+}
+
 public struct PriceHistoryChartView: View {
     @ObservedObject var viewModel: DashboardViewModel
     let item: TrackedItem
@@ -230,24 +314,35 @@ public struct PriceHistoryChartView: View {
 
     @StateObject private var interaction = ChartInteractionState()
 
+    private static let darkCanvasColor = Color(hex: "#161922")
+    private static let darkAxisLabelColor = Color(hex: "#CBD5E1")
+    private static let lightAxisLabelColor = Color(hex: "#334155")
+    private static let lightSlateColor = Color(hex: "#0F172A")
+    private static let darkTooltipFill = Color(hex: "#1C212E").opacity(0.95)
+    private static let lightTooltipFill = Color.white.opacity(0.96)
+    private static let deltaGreenColor = Color(hex: "#10B981")
+    private static let deltaRedColor = Color(hex: "#F87171")
+    private static let deltaNeutralColor = Color(hex: "#9CA3AF")
+    private static let clearBadgeColor = Color(hex: "#F59E0B")
+
     private var isGraphDark: Bool {
         viewModel.isEffectiveGraphDark(systemColorScheme: colorScheme)
     }
 
     private var graphCanvasColor: Color {
-        isGraphDark ? Color(hex: "#161922") : Color.white
+        isGraphDark ? Self.darkCanvasColor : Color.white
     }
 
     private var graphAxisLabelColor: Color {
-        isGraphDark ? Color(hex: "#CBD5E1") : Color(hex: "#334155")
+        isGraphDark ? Self.darkAxisLabelColor : Self.lightAxisLabelColor
     }
 
     private var graphGridColor: Color {
-        isGraphDark ? Color.white.opacity(0.10) : Color(hex: "#0F172A").opacity(0.10)
+        isGraphDark ? Color.white.opacity(0.10) : Self.lightSlateColor.opacity(0.10)
     }
 
     private var graphCrosshairColor: Color {
-        isGraphDark ? Color.white.opacity(0.45) : Color(hex: "#0F172A").opacity(0.40)
+        isGraphDark ? Color.white.opacity(0.45) : Self.lightSlateColor.opacity(0.40)
     }
 
     private static let minChartHeight: CGFloat = 150
@@ -268,6 +363,7 @@ public struct PriceHistoryChartView: View {
         let date: Date
         let dateLabel: String
         let price: Double
+        let priceCents: Int
         let colorHex: String
     }
 
@@ -275,61 +371,74 @@ public struct PriceHistoryChartView: View {
         let id: Int64
         let sourceName: String
         let colorHex: String
+        let color: Color
         let points: [ChartSeriesPoint]
     }
 
+    private struct ChartRenderSnapshot {
+        let primaryPoints: [ChartSeriesPoint]
+        let visibleExtraSources: [TrackedItemSource]
+        let extraSourceSeries: [ExtraSourceSeries]
+        let baseXDomain: ClosedRange<Date>
+        let xDomain: ClosedRange<Date>
+        let yDomain: ClosedRange<Double>
+        let hoveredPoint: ChartSeriesPoint?
+        let displayedTargetPriceCents: Int?
+        let xAxisTicks: [Date]
+        let isZoomedOrPanned: Bool
+    }
+
     private var currentChartHeight: CGFloat {
-        let raw = (interaction.liveChartHeight ?? CGFloat(viewModel.settings.chartHeight)) * uiScale
-        return min(Self.maxChartHeight, max(Self.minChartHeight, raw))
-    }
-
-    private var primarySeriesKey: String {
-        "primary-\(item.id)-\(item.shopId)"
-    }
-
-    private var primaryPoints: [ChartSeriesPoint] {
-        viewModel.filteredChartHistory.map { pt in
-            ChartSeriesPoint(
-                id: "main-\(pt.recordedDate)",
-                seriesKey: primarySeriesKey,
-                seriesName: item.shopId,
-                date: pt.date,
-                dateLabel: pt.recordedDate,
-                price: Double(pt.priceCents) / 100.0,
-                colorHex: accent.primaryHex
-            )
-        }
-    }
-
-    private var visibleExtraSources: [TrackedItemSource] {
-        viewModel.selectedSources.filter { !interaction.hiddenSourceIds.contains($0.id) }
+        let logicalHeight = interaction.liveChartHeight ?? CGFloat(viewModel.settings.chartHeight)
+        let scaled = logicalHeight * uiScale
+        return min(Self.maxChartHeight * max(1.0, uiScale), max(Self.minChartHeight, scaled))
     }
 
     private func resolvedSourceColorHex(_ src: TrackedItemSource) -> String {
         src.displayColorHex(primaryHex: accent.primaryHex)
     }
 
-    private var extraSourceSeries: [ExtraSourceSeries] {
-        var result: [ExtraSourceSeries] = []
-        for src in visibleExtraSources {
+    private func buildRenderSnapshot() -> ChartRenderSnapshot {
+        let primaryKey = "primary-\(item.id)-\(item.shopId)"
+        let primaryHex = accent.primaryHex
+        let primary: [ChartSeriesPoint] = viewModel.filteredChartHistory.map { pt in
+            ChartSeriesPoint(
+                id: "main-\(pt.id)",
+                seriesKey: primaryKey,
+                seriesName: item.shopId,
+                date: pt.date,
+                dateLabel: pt.recordedDate,
+                price: Double(pt.priceCents) / 100.0,
+                priceCents: pt.priceCents,
+                colorHex: primaryHex
+            )
+        }
+
+        let visibleExtras = viewModel.selectedSources.filter { !interaction.hiddenSourceIds.contains($0.id) }
+        var extraSeries: [ExtraSourceSeries] = []
+        extraSeries.reserveCapacity(visibleExtras.count)
+        let calendar = Calendar.current
+
+        for src in visibleExtras {
             let colorHex = resolvedSourceColorHex(src)
             let key = "src-\(src.id)-\(src.sourceName)"
             let history = viewModel.selectedSourceHistory[src.id] ?? []
             var points: [ChartSeriesPoint] = history.map { pt in
                 let converted = CurrencyFormatter.convertCents(pt.priceCents, from: src.currency, to: item.currency)
                 return ChartSeriesPoint(
-                    id: "src-\(src.id)-\(pt.recordedDate)",
+                    id: "src-\(src.id)-\(pt.id)",
                     seriesKey: key,
                     seriesName: src.sourceName,
                     date: pt.date,
                     dateLabel: pt.recordedDate,
                     price: Double(converted) / 100.0,
+                    priceCents: converted,
                     colorHex: colorHex
                 )
             }
             if points.isEmpty, let priceCents = src.currentPriceCents, priceCents > 0 {
                 let refDate = src.lastCheckedUtc ?? src.createdUtc
-                let dayDate = Calendar.current.startOfDay(for: refDate)
+                let dayDate = calendar.startOfDay(for: refDate)
                 let dateLabel = DateFormatting.dateOnlyString(from: refDate)
                 let converted = CurrencyFormatter.convertCents(priceCents, from: src.currency, to: item.currency)
                 points.append(ChartSeriesPoint(
@@ -339,41 +448,148 @@ public struct PriceHistoryChartView: View {
                     date: dayDate,
                     dateLabel: dateLabel,
                     price: Double(converted) / 100.0,
+                    priceCents: converted,
                     colorHex: colorHex
                 ))
             }
             if !points.isEmpty {
-                result.append(ExtraSourceSeries(
+                extraSeries.append(ExtraSourceSeries(
                     id: src.id,
                     sourceName: src.sourceName,
                     colorHex: colorHex,
+                    color: Color(hex: colorHex),
                     points: points
                 ))
             }
         }
-        return result
-    }
 
-    private var extraSourcePoints: [ChartSeriesPoint] {
-        extraSourceSeries.flatMap(\.points)
-    }
+        // Compute baseXDomain in a single pass without intermediate array allocations
+        var minDate: Date?
+        var maxDate: Date?
+        for pt in primary {
+            if minDate == nil || pt.date < minDate! { minDate = pt.date }
+            if maxDate == nil || pt.date > maxDate! { maxDate = pt.date }
+        }
+        for series in extraSeries {
+            for pt in series.points {
+                if minDate == nil || pt.date < minDate! { minDate = pt.date }
+                if maxDate == nil || pt.date > maxDate! { maxDate = pt.date }
+            }
+        }
 
-    private var baseXDomain: ClosedRange<Date> {
-        let allDates = primaryPoints.map(\.date) + extraSourcePoints.map(\.date)
-        guard let minD = allDates.min(), let maxD = allDates.max() else {
+        let baseDomain: ClosedRange<Date>
+        if let minD = minDate, let maxD = maxDate {
+            let span = maxD.timeIntervalSince(minD)
+            if span < 3_600 {
+                let pad: TimeInterval = 43_200
+                baseDomain = minD.addingTimeInterval(-pad)...maxD.addingTimeInterval(pad)
+            } else {
+                let pad = span * 0.05
+                baseDomain = minD.addingTimeInterval(-pad)...maxD.addingTimeInterval(pad)
+            }
+        } else {
             let now = Date()
-            return now.addingTimeInterval(-86_400)...now
+            baseDomain = now.addingTimeInterval(-86_400)...now
         }
-        let span = maxD.timeIntervalSince(minD)
-        if span < 3_600 {
-            let pad: TimeInterval = 43_200
-            return minD.addingTimeInterval(-pad)...maxD.addingTimeInterval(pad)
+
+        let baseSpan = max(1, baseDomain.upperBound.timeIntervalSince(baseDomain.lowerBound))
+        let activeXDomain: ClosedRange<Date>
+        if interaction.zoomFactor > Self.minZoom + 0.001 {
+            let visibleSpan = baseSpan / interaction.zoomFactor
+            let clampedPan = clampedPanOffset(interaction.panOffsetX, baseDomain: baseDomain, zoom: interaction.zoomFactor)
+            let centerTime = baseDomain.lowerBound.timeIntervalSinceReferenceDate + baseSpan / 2.0 + clampedPan
+            let low = Date(timeIntervalSinceReferenceDate: centerTime - visibleSpan / 2.0)
+            let high = Date(timeIntervalSinceReferenceDate: centerTime + visibleSpan / 2.0)
+            activeXDomain = low...high
+        } else {
+            activeXDomain = baseDomain
         }
-        let pad = span * 0.05
-        return minD.addingTimeInterval(-pad)...maxD.addingTimeInterval(pad)
+
+        let displayedTarget: Int?
+        if let dragging = interaction.draggingTargetPriceCents, dragging > 0 {
+            displayedTarget = dragging
+        } else if let target = item.targetPriceCents, target > 0 {
+            displayedTarget = target
+        } else {
+            displayedTarget = nil
+        }
+
+        let activeYDomain: ClosedRange<Double>
+        if let frozen = interaction.frozenDragYDomain {
+            activeYDomain = frozen
+        } else {
+            var minP: Double?
+            var maxP: Double?
+            func includePrice(_ price: Double) {
+                if minP == nil || price < minP! { minP = price }
+                if maxP == nil || price > maxP! { maxP = price }
+            }
+            for pt in primary where pt.date >= activeXDomain.lowerBound && pt.date <= activeXDomain.upperBound {
+                includePrice(pt.price)
+            }
+            for series in extraSeries {
+                for pt in series.points where pt.date >= activeXDomain.lowerBound && pt.date <= activeXDomain.upperBound {
+                    includePrice(pt.price)
+                }
+            }
+            if minP == nil {
+                for pt in primary { includePrice(pt.price) }
+                for series in extraSeries {
+                    for pt in series.points { includePrice(pt.price) }
+                }
+            }
+            if let target = displayedTarget, target > 0 {
+                includePrice(Double(target) / 100.0)
+            }
+            if let low = item.lowestPriceCents, low > 0, interaction.zoomFactor <= 1.25 {
+                includePrice(Double(low) / 100.0)
+            }
+            if let lowVal = minP, let highVal = maxP {
+                let span = max(highVal - lowVal, highVal * 0.08, 1.0)
+                let low = max(0, lowVal - span * 0.14)
+                let high = highVal + span * 0.16
+                activeYDomain = low...max(low + 1.0, high)
+            } else {
+                activeYDomain = 0...100
+            }
+        }
+
+        let hovered: ChartSeriesPoint?
+        if !interaction.isPlacingAlert,
+           interaction.draggingTargetPriceCents == nil,
+           interaction.dragMode != .panning,
+           let hoveredId = interaction.hoveredPointId {
+            hovered = primary.first(where: { $0.id == hoveredId })
+        } else {
+            hovered = nil
+        }
+
+        let ticks = computeXAxisTickDates(
+            for: activeXDomain,
+            primaryPoints: primary,
+            extraSeries: extraSeries
+        )
+        let zoomedOrPanned = interaction.zoomFactor > Self.minZoom + 0.001 || abs(interaction.panOffsetX) > 1
+
+        return ChartRenderSnapshot(
+            primaryPoints: primary,
+            visibleExtraSources: visibleExtras,
+            extraSourceSeries: extraSeries,
+            baseXDomain: baseDomain,
+            xDomain: activeXDomain,
+            yDomain: activeYDomain,
+            hoveredPoint: hovered,
+            displayedTargetPriceCents: displayedTarget,
+            xAxisTicks: ticks,
+            isZoomedOrPanned: zoomedOrPanned
+        )
     }
 
-    private func xAxisTickDates(for domain: ClosedRange<Date>) -> [Date] {
+    private func computeXAxisTickDates(
+        for domain: ClosedRange<Date>,
+        primaryPoints: [ChartSeriesPoint],
+        extraSeries: [ExtraSourceSeries]
+    ) -> [Date] {
         let calendar = Calendar.current
         let lowerDay = calendar.startOfDay(for: domain.lowerBound)
         let upperDay = calendar.startOfDay(for: domain.upperBound)
@@ -385,8 +601,10 @@ public struct PriceHistoryChartView: View {
             for pt in primaryPoints {
                 uniqueDays.insert(calendar.startOfDay(for: pt.date))
             }
-            for pt in extraSourcePoints {
-                uniqueDays.insert(calendar.startOfDay(for: pt.date))
+            for series in extraSeries {
+                for pt in series.points {
+                    uniqueDays.insert(calendar.startOfDay(for: pt.date))
+                }
             }
             let sorted = uniqueDays.sorted().filter { $0 >= domain.lowerBound && $0 <= domain.upperBound }
             if !sorted.isEmpty {
@@ -412,64 +630,42 @@ public struct PriceHistoryChartView: View {
         return ticks
     }
 
-    private func clampedPanOffset(_ proposed: TimeInterval, zoom: Double? = nil) -> TimeInterval {
-        let base = baseXDomain
-        let baseSpan = max(1, base.upperBound.timeIntervalSince(base.lowerBound))
+    private func clampedPanOffset(
+        _ proposed: TimeInterval,
+        baseDomain: ClosedRange<Date>,
+        zoom: Double? = nil
+    ) -> TimeInterval {
+        let baseSpan = max(1, baseDomain.upperBound.timeIntervalSince(baseDomain.lowerBound))
         let effectiveZoom = max(Self.minZoom, min(Self.maxZoom, zoom ?? interaction.zoomFactor))
         let visibleSpan = baseSpan / effectiveZoom
         let maxPan = max(0, (baseSpan - visibleSpan) / 2.0)
         return max(-maxPan, min(maxPan, proposed))
     }
 
-    private var xDomain: ClosedRange<Date> {
-        let base = baseXDomain
-        let baseSpan = max(1, base.upperBound.timeIntervalSince(base.lowerBound))
-        guard interaction.zoomFactor > Self.minZoom + 0.001 else {
-            return base
-        }
-        let visibleSpan = baseSpan / interaction.zoomFactor
-        let centerTime = base.lowerBound.timeIntervalSinceReferenceDate + baseSpan / 2.0 + clampedPanOffset(interaction.panOffsetX)
-        let low = Date(timeIntervalSinceReferenceDate: centerTime - visibleSpan / 2.0)
-        let high = Date(timeIntervalSinceReferenceDate: centerTime + visibleSpan / 2.0)
-        return low...high
-    }
+    private func nearestPrimaryPointId(
+        to targetDate: Date,
+        in snapshot: ChartRenderSnapshot
+    ) -> String? {
+        guard !snapshot.primaryPoints.isEmpty else { return nil }
+        var bestVisible: ChartSeriesPoint?
+        var bestVisibleDist: TimeInterval = .greatestFiniteMagnitude
+        var bestAny: ChartSeriesPoint?
+        var bestAnyDist: TimeInterval = .greatestFiniteMagnitude
 
-    private var displayedTargetPriceCents: Int? {
-        if let dragging = interaction.draggingTargetPriceCents, dragging > 0 {
-            return dragging
+        for pt in snapshot.primaryPoints {
+            let dist = abs(pt.date.timeIntervalSince(targetDate))
+            if dist < bestAnyDist {
+                bestAnyDist = dist
+                bestAny = pt
+            }
+            if pt.date >= snapshot.xDomain.lowerBound && pt.date <= snapshot.xDomain.upperBound {
+                if dist < bestVisibleDist {
+                    bestVisibleDist = dist
+                    bestVisible = pt
+                }
+            }
         }
-        if let target = item.targetPriceCents, target > 0 {
-            return target
-        }
-        return nil
-    }
-
-    private var yDomain: ClosedRange<Double> {
-        if let frozen = interaction.frozenDragYDomain {
-            return frozen
-        }
-
-        let currentX = xDomain
-        var visiblePrices = (primaryPoints + extraSourcePoints)
-            .filter { $0.date >= currentX.lowerBound && $0.date <= currentX.upperBound }
-            .map(\.price)
-
-        if visiblePrices.isEmpty {
-            visiblePrices = primaryPoints.map(\.price) + extraSourcePoints.map(\.price)
-        }
-        if let target = displayedTargetPriceCents, target > 0 {
-            visiblePrices.append(Double(target) / 100.0)
-        }
-        if let low = item.lowestPriceCents, low > 0, interaction.zoomFactor <= 1.25 {
-            visiblePrices.append(Double(low) / 100.0)
-        }
-        guard let minP = visiblePrices.min(), let maxP = visiblePrices.max() else {
-            return 0...100
-        }
-        let span = max(maxP - minP, maxP * 0.08, 1.0)
-        let low = max(0, minP - span * 0.14)
-        let high = maxP + span * 0.16
-        return low...max(low + 1.0, high)
+        return (bestVisible ?? bestAny)?.id
     }
 
     private static let scrubDateFormatter: DateFormatter = {
@@ -479,30 +675,15 @@ public struct PriceHistoryChartView: View {
         return df
     }()
 
-    private var hoveredPoint: ChartSeriesPoint? {
-        guard !interaction.isPlacingAlert,
-              interaction.draggingTargetPriceCents == nil,
-              interaction.dragMode != .panning,
-              let selectedDate = interaction.selectedDate else {
+    private func periodDelta(for snapshot: ChartRenderSnapshot) -> (text: String, color: Color)? {
+        guard snapshot.primaryPoints.count >= 2,
+              let first = snapshot.primaryPoints.first,
+              let end = snapshot.hoveredPoint ?? snapshot.primaryPoints.last,
+              first.priceCents > 0 else {
             return nil
         }
-        let currentX = xDomain
-        let candidates = primaryPoints.filter { $0.date >= currentX.lowerBound && $0.date <= currentX.upperBound }
-        let pool = candidates.isEmpty ? primaryPoints : candidates
-        return pool.min(by: {
-            abs($0.date.timeIntervalSince(selectedDate)) < abs($1.date.timeIntervalSince(selectedDate))
-        })
-    }
-
-    private var periodDelta: (text: String, color: Color)? {
-        guard primaryPoints.count >= 2,
-              let first = primaryPoints.first,
-              let end = hoveredPoint ?? primaryPoints.last,
-              first.price > 0 else {
-            return nil
-        }
-        let firstCents = Int((first.price * 100.0).rounded())
-        let endCents = Int((end.price * 100.0).rounded())
+        let firstCents = first.priceCents
+        let endCents = end.priceCents
         let diffCents = endCents - firstCents
         let pct = (Double(diffCents) / Double(max(1, firstCents))) * 100.0
         let rangeLabel = viewModel.chartRange.rawValue
@@ -510,50 +691,45 @@ public struct PriceHistoryChartView: View {
         if diffCents < 0 {
             let formatted = CurrencyFormatter.formatCents(abs(diffCents), currency: item.currency)
             let pctText = String(format: "%.1f%%", pct)
-            return ("▼ -\(formatted) (\(pctText)) · \(rangeLabel)", Color(hex: "#10B981"))
+            return ("▼ -\(formatted) (\(pctText)) · \(rangeLabel)", Self.deltaGreenColor)
         } else if diffCents > 0 {
             let formatted = CurrencyFormatter.formatCents(diffCents, currency: item.currency)
             let pctText = String(format: "+%.1f%%", pct)
-            return ("▲ +\(formatted) (\(pctText)) · \(rangeLabel)", Color(hex: "#F87171"))
+            return ("▲ +\(formatted) (\(pctText)) · \(rangeLabel)", Self.deltaRedColor)
         } else {
-            return ("• 0% · \(rangeLabel)", Color(hex: "#9CA3AF"))
+            return ("• 0% · \(rangeLabel)", Self.deltaNeutralColor)
         }
     }
 
-    private var scrubReadoutText: String? {
-        guard let hovered = hoveredPoint else { return nil }
-        let dateStr = Self.scrubDateFormatter.string(from: hovered.date)
-        let priceStr = CurrencyFormatter.formatCents(Int((hovered.price * 100.0).rounded()), currency: item.currency)
-        return "\(dateStr) · \(priceStr)"
-    }
-
-    private var hoveredExtraValues: [(id: Int64, name: String, colorHex: String, formatted: String)] {
-        guard let hovered = hoveredPoint else { return [] }
-        var rows: [(id: Int64, name: String, colorHex: String, formatted: String)] = []
-        for src in visibleExtraSources {
-            let history = viewModel.selectedSourceHistory[src.id] ?? []
-            guard let nearest = history.min(by: {
+    private func hoveredExtraValues(for snapshot: ChartRenderSnapshot) -> [(id: Int64, name: String, color: Color, formatted: String)] {
+        guard let hovered = snapshot.hoveredPoint else { return [] }
+        var rows: [(id: Int64, name: String, color: Color, formatted: String)] = []
+        for series in snapshot.extraSourceSeries {
+            guard let nearest = series.points.min(by: {
                 abs($0.date.timeIntervalSince(hovered.date)) < abs($1.date.timeIntervalSince(hovered.date))
             }) else {
                 continue
             }
             if abs(nearest.date.timeIntervalSince(hovered.date)) <= 86_400 * 3 {
-                let converted = CurrencyFormatter.convertCents(nearest.priceCents, from: src.currency, to: item.currency)
-                rows.append((src.id, src.sourceName, resolvedSourceColorHex(src), CurrencyFormatter.formatCents(converted, currency: item.currency)))
+                rows.append((
+                    series.id,
+                    series.sourceName,
+                    series.color,
+                    CurrencyFormatter.formatCents(nearest.priceCents, currency: item.currency)
+                ))
             }
         }
         return rows
     }
 
-    private var isZoomedOrPanned: Bool {
-        interaction.zoomFactor > Self.minZoom + 0.001 || abs(interaction.panOffsetX) > 1
-    }
-
     public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            headerRow
+        let snapshot = buildRenderSnapshot()
+        let hasPoints = !snapshot.primaryPoints.isEmpty
 
-            if interaction.isPlacingAlert && !primaryPoints.isEmpty {
+        VStack(alignment: .leading, spacing: 10) {
+            headerRow(snapshot: snapshot)
+
+            if interaction.isPlacingAlert && hasPoints {
                 HStack(spacing: 6) {
                     Image(systemName: "target")
                         .scaledFont(size: 11, weight: .semibold)
@@ -592,7 +768,7 @@ public struct PriceHistoryChartView: View {
                 )
             }
 
-            if primaryPoints.isEmpty {
+            if !hasPoints {
                 VStack(spacing: 6) {
                     Image(systemName: "chart.xyaxis.line")
                         .scaledFont(size: 26)
@@ -604,11 +780,11 @@ public struct PriceHistoryChartView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: currentChartHeight)
             } else {
-                chartArea
+                chartArea(snapshot: snapshot)
             }
 
             if viewModel.viewLayout.showGraphLegend {
-                legendSection
+                legendSection(snapshot: snapshot)
             }
 
             resizeHandle
@@ -624,34 +800,21 @@ public struct PriceHistoryChartView: View {
 
     // MARK: - Header
 
-    private var headerRow: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                headerTitleGroup
-                Spacer(minLength: 4)
-                headerControlsGroup
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    headerTitleGroup
-                    Spacer(minLength: 4)
-                }
-                HStack(spacing: 6) {
-                    headerControlsGroup
-                    Spacer(minLength: 0)
-                }
-            }
+    private func headerRow(snapshot: ChartRenderSnapshot) -> some View {
+        SplitOrStackHeaderLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+            headerTitleGroup(snapshot: snapshot)
+            headerControlsGroup(snapshot: snapshot)
         }
     }
 
-    private var headerTitleGroup: some View {
+    private func headerTitleGroup(snapshot: ChartRenderSnapshot) -> some View {
         HStack(spacing: 6) {
             Text("Price History")
                 .scaledFont(size: 13.5, weight: .semibold)
                 .lineLimit(1)
                 .fixedSize()
 
-            if let delta = periodDelta {
+            if let delta = periodDelta(for: snapshot) {
                 Text(delta.text)
                     .scaledFont(size: 10.5, weight: .semibold, design: .rounded)
                     .foregroundStyle(delta.color)
@@ -662,15 +825,7 @@ public struct PriceHistoryChartView: View {
                     .fixedSize()
             }
 
-            if let scrub = scrubReadoutText {
-                Text(scrub)
-                    .scaledFont(size: 10.5, weight: .medium, design: .rounded)
-                    .foregroundStyle(Color.secondary)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-
-            if isZoomedOrPanned {
+            if snapshot.isZoomedOrPanned {
                 Text(String(format: "%.1f×", interaction.zoomFactor))
                     .scaledFont(size: 10, weight: .semibold, design: .monospaced)
                     .foregroundStyle(accent.primary)
@@ -682,12 +837,13 @@ public struct PriceHistoryChartView: View {
         }
     }
 
-    private var headerControlsGroup: some View {
-        HStack(spacing: 6) {
+    private func headerControlsGroup(snapshot: ChartRenderSnapshot) -> some View {
+        let isEmpty = snapshot.primaryPoints.isEmpty
+        return HStack(spacing: 6) {
             // Set Alert on Graph toggle
             Button {
                 interaction.isPlacingAlert.toggle()
-                if !interaction.isPlacingAlert {
+                if !interaction.isPlacingAlert && interaction.hoverPriceCents != nil {
                     interaction.hoverPriceCents = nil
                 }
             } label: {
@@ -716,15 +872,17 @@ public struct PriceHistoryChartView: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .disabled(primaryPoints.isEmpty)
-            .opacity(primaryPoints.isEmpty ? 0.40 : 1.0)
-            .help(primaryPoints.isEmpty ? "Refresh price once to enable setting an alert on the chart (or use Target Alert above)" : (interaction.isPlacingAlert ? "Click chart to place target alert (click again to cancel)" : "Place a target price alert directly on the graph"))
+            .disabled(isEmpty)
+            .opacity(isEmpty ? 0.40 : 1.0)
+            .help(isEmpty ? "Refresh price once to enable setting an alert on the chart (or use Target Alert above)" : (interaction.isPlacingAlert ? "Click chart to place target alert (click again to cancel)" : "Place a target price alert directly on the graph"))
 
             // Timeframe Segmented Pills
             HStack(spacing: 2) {
                 ForEach(ChartRange.allCases) { range in
                     Button {
-                        viewModel.chartRange = range
+                        if viewModel.chartRange != range {
+                            viewModel.chartRange = range
+                        }
                     } label: {
                         Text(range.rawValue)
                             .scaledFont(size: 11, weight: viewModel.chartRange == range ? .semibold : .medium)
@@ -748,9 +906,9 @@ public struct PriceHistoryChartView: View {
 
             // Zoom Controls
             HStack(spacing: 4) {
-                let zoomOutDisabled = interaction.zoomFactor <= Self.minZoom + 0.001 || primaryPoints.isEmpty
+                let zoomOutDisabled = interaction.zoomFactor <= Self.minZoom + 0.001 || isEmpty
                 Button {
-                    applyZoomDelta(-0.5)
+                    applyZoomDelta(-0.5, baseDomain: snapshot.baseXDomain)
                 } label: {
                     Image(systemName: "minus.magnifyingglass")
                         .scaledFont(size: 11)
@@ -762,9 +920,9 @@ public struct PriceHistoryChartView: View {
                 .opacity(zoomOutDisabled ? 0.35 : 1.0)
                 .help("Zoom out")
 
-                let zoomInDisabled = interaction.zoomFactor >= Self.maxZoom - 0.001 || primaryPoints.isEmpty
+                let zoomInDisabled = interaction.zoomFactor >= Self.maxZoom - 0.001 || isEmpty
                 Button {
-                    applyZoomDelta(0.5)
+                    applyZoomDelta(0.5, baseDomain: snapshot.baseXDomain)
                 } label: {
                     Image(systemName: "plus.magnifyingglass")
                         .scaledFont(size: 11)
@@ -776,7 +934,7 @@ public struct PriceHistoryChartView: View {
                 .opacity(zoomInDisabled ? 0.35 : 1.0)
                 .help("Zoom in (or scroll wheel over graph)")
 
-                if isZoomedOrPanned {
+                if snapshot.isZoomedOrPanned {
                     Button("Reset") {
                         interaction.resetZoomAndPan()
                     }
@@ -809,28 +967,35 @@ public struct PriceHistoryChartView: View {
 
     // MARK: - Chart Area
 
-    private var chartArea: some View {
-        let activeYDomain = yDomain
-        let activeXDomain = xDomain
-        let areaTopOpacity: Double = visibleExtraSources.isEmpty ? 0.38 : 0.16
+    private func chartArea(snapshot: ChartRenderSnapshot) -> some View {
+        let activeYDomain = snapshot.yDomain
+        let activeXDomain = snapshot.xDomain
+        let primary = snapshot.primaryPoints
+        let primaryCount = primary.count
+        let showPrimaryPoints = primaryCount <= 12
+        let primarySymbolSize: CGFloat = primaryCount == 1 ? 42 : 24
+        let areaTopOpacity: Double = snapshot.visibleExtraSources.isEmpty ? 0.38 : 0.16
+        let accentPrimary = accent.primary
+        let areaGradient = LinearGradient(
+            colors: [accentPrimary.opacity(areaTopOpacity), accentPrimary.opacity(0.0)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        let darkGraph = isGraphDark
+        let gridColor = graphGridColor
+        let axisLabelColor = graphAxisLabelColor
 
         return ZStack(alignment: .topLeading) {
             Chart {
                 // Primary Area + Line (Apple Stocks styling)
-                ForEach(primaryPoints) { pt in
+                ForEach(primary) { pt in
                     AreaMark(
                         x: .value("Date", pt.date),
                         yStart: .value("Baseline", activeYDomain.lowerBound),
                         yEnd: .value("Price", pt.price)
                     )
                     .interpolationMethod(.catmullRom)
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [accent.primary.opacity(areaTopOpacity), accent.primary.opacity(0.0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
+                    .foregroundStyle(areaGradient)
 
                     LineMark(
                         x: .value("Date", pt.date),
@@ -839,20 +1004,23 @@ public struct PriceHistoryChartView: View {
                     )
                     .interpolationMethod(.catmullRom)
                     .lineStyle(StrokeStyle(lineWidth: 2.5))
-                    .foregroundStyle(accent.primary)
+                    .foregroundStyle(accentPrimary)
 
-                    if primaryPoints.count <= 12 {
+                    if showPrimaryPoints {
                         PointMark(
                             x: .value("Date", pt.date),
                             y: .value("Price", pt.price)
                         )
-                        .foregroundStyle(accent.primary)
-                        .symbolSize(primaryPoints.count == 1 ? 42 : 24)
+                        .foregroundStyle(accentPrimary)
+                        .symbolSize(primarySymbolSize)
                     }
                 }
 
                 // Visible extra comparison sources (diamond markers remain visible even for single-point stores)
-                ForEach(extraSourceSeries) { series in
+                ForEach(snapshot.extraSourceSeries) { series in
+                    let showSeriesPoints = series.points.count <= 12
+                    let seriesSymbolSize: CGFloat = series.points.count == 1 ? 52 : 36
+                    let seriesColor = series.color
                     ForEach(series.points) { pt in
                         LineMark(
                             x: .value("Date", pt.date),
@@ -861,22 +1029,22 @@ public struct PriceHistoryChartView: View {
                         )
                         .interpolationMethod(.catmullRom)
                         .lineStyle(StrokeStyle(lineWidth: 1.8, dash: [4, 3]))
-                        .foregroundStyle(Color(hex: series.colorHex))
+                        .foregroundStyle(seriesColor)
 
-                        if series.points.count <= 12 {
+                        if showSeriesPoints {
                             PointMark(
                                 x: .value("Date", pt.date),
                                 y: .value("Price", pt.price)
                             )
                             .symbol(.diamond)
-                            .symbolSize(series.points.count == 1 ? 52 : 36)
-                            .foregroundStyle(Color(hex: series.colorHex))
+                            .symbolSize(seriesSymbolSize)
+                            .foregroundStyle(seriesColor)
                         }
                     }
                 }
 
                 // Existing / Dragging Target Price RuleMark
-                if let targetCents = displayedTargetPriceCents, targetCents > 0 {
+                if let targetCents = snapshot.displayedTargetPriceCents, targetCents > 0 {
                     let isDragging = interaction.draggingTargetPriceCents != nil
                     let isHighlighted = isDragging || interaction.isHoveringTargetLine || interaction.isHoveringTargetClearButton
                     let targetFormatted = CurrencyFormatter.formatCents(targetCents, currency: item.currency)
@@ -901,7 +1069,7 @@ public struct PriceHistoryChartView: View {
                                 Capsule().fill(
                                     isDragging
                                         ? LiquidGlass.appleGreen
-                                        : (isGraphDark ? Color.black.opacity(0.68) : Color.white.opacity(0.92))
+                                        : (darkGraph ? Color.black.opacity(0.68) : Color.white.opacity(0.92))
                                 )
                             )
                         }
@@ -928,14 +1096,14 @@ public struct PriceHistoryChartView: View {
                 }
 
                 // Historical Low RuleMark
-                if let low = item.lowestPriceCents, low > 0, primaryPoints.count > 1 {
+                if let low = item.lowestPriceCents, low > 0, primaryCount > 1 {
                     RuleMark(y: .value("Low", Double(low) / 100.0))
                         .lineStyle(StrokeStyle(lineWidth: 1.0, dash: [2, 3]))
                         .foregroundStyle(LiquidGlass.appleAmber.opacity(0.75))
                 }
 
                 // Hover Crosshair
-                if let hovered = hoveredPoint {
+                if let hovered = snapshot.hoveredPoint {
                     RuleMark(x: .value("Selected", hovered.date))
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                         .foregroundStyle(graphCrosshairColor)
@@ -944,7 +1112,7 @@ public struct PriceHistoryChartView: View {
                         x: .value("Selected", hovered.date),
                         y: .value("Price", hovered.price)
                     )
-                    .foregroundStyle(isGraphDark ? Color.white : Color(hex: "#0F172A"))
+                    .foregroundStyle(darkGraph ? Color.white : Self.lightSlateColor)
                     .symbolSize(52)
                 }
             }
@@ -956,25 +1124,25 @@ public struct PriceHistoryChartView: View {
             .chartYAxis {
                 AxisMarks(position: .leading) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.75, dash: [4, 4]))
-                        .foregroundStyle(graphGridColor)
+                        .foregroundStyle(gridColor)
                     AxisValueLabel {
                         if let doubleVal = value.as(Double.self) {
                             Text(CurrencyFormatter.formatCents(Int((doubleVal * 100).rounded()), currency: item.currency))
                                 .scaledFont(size: 10)
-                                .foregroundStyle(graphAxisLabelColor)
+                                .foregroundStyle(axisLabelColor)
                         }
                     }
                 }
             }
             .chartXAxis {
-                AxisMarks(values: xAxisTickDates(for: activeXDomain)) { value in
+                AxisMarks(values: snapshot.xAxisTicks) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.75, dash: [4, 4]))
-                        .foregroundStyle(graphGridColor.opacity(0.75))
+                        .foregroundStyle(gridColor.opacity(0.75))
                     AxisValueLabel {
                         if let d = value.as(Date.self) {
                             Text(d, format: .dateTime.month(.abbreviated).day())
                                 .scaledFont(size: 10)
-                                .foregroundStyle(graphAxisLabelColor)
+                                .foregroundStyle(axisLabelColor)
                         }
                     }
                 }
@@ -987,15 +1155,21 @@ public struct PriceHistoryChartView: View {
                         .onContinuousHover { phase in
                             switch phase {
                             case .active(let location):
-                                interaction.isHoveredChart = true
+                                if !interaction.isHoveredChart {
+                                    interaction.isHoveredChart = true
+                                }
                                 guard let plotFrame = proxy.plotFrame else { return }
                                 let frame = geo[plotFrame]
                                 let localX = location.x - frame.origin.x
                                 let localY = location.y - frame.origin.y
 
                                 if interaction.isPlacingAlert {
-                                    interaction.selectedDate = nil
-                                    interaction.isHoveringTargetLine = false
+                                    if interaction.hoveredPointId != nil {
+                                        interaction.hoveredPointId = nil
+                                    }
+                                    if interaction.isHoveringTargetLine {
+                                        interaction.isHoveringTargetLine = false
+                                    }
                                     let nextPrice = priceCents(
                                         atLocalY: localY,
                                         plotHeight: frame.height,
@@ -1015,7 +1189,11 @@ public struct PriceHistoryChartView: View {
                                        let targetY = proxy.position(forY: Double(target) / 100.0) {
                                         hoveringTarget = abs(localY - targetY) <= 14
                                         let canvasY = frame.origin.y + targetY + 6
-                                        if interaction.targetLineCanvasY != canvasY {
+                                        if let existingY = interaction.targetLineCanvasY {
+                                            if abs(existingY - canvasY) > 0.5 {
+                                                interaction.targetLineCanvasY = canvasY
+                                            }
+                                        } else {
                                             interaction.targetLineCanvasY = canvasY
                                         }
                                     } else {
@@ -1028,9 +1206,9 @@ public struct PriceHistoryChartView: View {
                                         interaction.isHoveringTargetLine = hoveringTarget
                                     }
                                     if let date: Date = proxy.value(atX: localX) {
-                                        let prev = interaction.selectedDate
-                                        if prev == nil || abs(date.timeIntervalSince(prev!)) > 1800 {
-                                            interaction.selectedDate = date
+                                        let nearestId = nearestPrimaryPointId(to: date, in: snapshot)
+                                        if interaction.hoveredPointId != nearestId {
+                                            interaction.hoveredPointId = nearestId
                                         }
                                     }
                                 }
@@ -1038,8 +1216,8 @@ public struct PriceHistoryChartView: View {
                                 if interaction.isHoveredChart {
                                     interaction.isHoveredChart = false
                                 }
-                                if interaction.selectedDate != nil {
-                                    interaction.selectedDate = nil
+                                if interaction.hoveredPointId != nil {
+                                    interaction.hoveredPointId = nil
                                 }
                                 if interaction.isHoveringTargetLine {
                                     interaction.isHoveringTargetLine = false
@@ -1066,12 +1244,16 @@ public struct PriceHistoryChartView: View {
                                                   abs(startLocalY - targetY) <= 14 {
                                             interaction.dragMode = .draggingTarget
                                             interaction.frozenDragYDomain = activeYDomain
-                                            interaction.selectedDate = nil
+                                            if interaction.hoveredPointId != nil {
+                                                interaction.hoveredPointId = nil
+                                            }
                                         } else if interaction.zoomFactor > Self.minZoom + 0.001 || NSEvent.modifierFlags.contains(.shift) {
                                             interaction.dragMode = .panning
                                             interaction.panStartOffsetX = interaction.panOffsetX
                                             interaction.panStartXSpan = activeXDomain.upperBound.timeIntervalSince(activeXDomain.lowerBound)
-                                            interaction.selectedDate = nil
+                                            if interaction.hoveredPointId != nil {
+                                                interaction.hoveredPointId = nil
+                                            }
                                         } else {
                                             return
                                         }
@@ -1079,25 +1261,37 @@ public struct PriceHistoryChartView: View {
 
                                     switch interaction.dragMode {
                                     case .placingAlert:
-                                        interaction.hoverPriceCents = priceCents(
+                                        let nextPrice = priceCents(
                                             atLocalY: localY,
                                             plotHeight: frame.height,
                                             proxy: proxy,
                                             domain: activeYDomain
                                         )
+                                        if interaction.hoverPriceCents != nextPrice {
+                                            interaction.hoverPriceCents = nextPrice
+                                        }
                                     case .draggingTarget:
                                         let frozen = interaction.frozenDragYDomain ?? activeYDomain
-                                        interaction.draggingTargetPriceCents = priceCents(
+                                        let nextPrice = priceCents(
                                             atLocalY: localY,
                                             plotHeight: frame.height,
                                             proxy: proxy,
                                             domain: frozen
                                         )
+                                        if interaction.draggingTargetPriceCents != nextPrice {
+                                            interaction.draggingTargetPriceCents = nextPrice
+                                        }
                                     case .panning:
                                         let width = max(1, Double(frame.width))
                                         let span = max(1, interaction.panStartXSpan)
                                         let deltaSeconds = -(Double(value.translation.width) / width) * span
-                                        interaction.panOffsetX = clampedPanOffset(interaction.panStartOffsetX + deltaSeconds)
+                                        let nextPan = clampedPanOffset(
+                                            interaction.panStartOffsetX + deltaSeconds,
+                                            baseDomain: snapshot.baseXDomain
+                                        )
+                                        if abs(interaction.panOffsetX - nextPan) > 0.5 {
+                                            interaction.panOffsetX = nextPan
+                                        }
                                     case .none:
                                         break
                                     }
@@ -1152,12 +1346,18 @@ public struct PriceHistoryChartView: View {
                     canZoomOut: interaction.zoomFactor > Self.minZoom + 0.001,
                     canPanHorizontally: interaction.zoomFactor > Self.minZoom + 0.001,
                     onZoomDelta: { delta in
-                        applyZoomDelta(delta)
+                        applyZoomDelta(delta, baseDomain: snapshot.baseXDomain)
                     },
                     onHorizontalPanDelta: { dx in
                         let span = max(1, activeXDomain.upperBound.timeIntervalSince(activeXDomain.lowerBound))
                         let deltaSeconds = -(dx / 450.0) * span
-                        interaction.panOffsetX = clampedPanOffset(interaction.panOffsetX + deltaSeconds)
+                        let nextPan = clampedPanOffset(
+                            interaction.panOffsetX + deltaSeconds,
+                            baseDomain: snapshot.baseXDomain
+                        )
+                        if abs(interaction.panOffsetX - nextPan) > 0.5 {
+                            interaction.panOffsetX = nextPan
+                        }
                     }
                 )
             )
@@ -1171,7 +1371,7 @@ public struct PriceHistoryChartView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(
-                        isGraphDark ? Color.white.opacity(0.08) : Color(hex: "#0F172A").opacity(0.10),
+                        darkGraph ? Color.white.opacity(0.08) : Self.lightSlateColor.opacity(0.10),
                         lineWidth: 0.75
                     )
                     .allowsHitTesting(false)
@@ -1196,31 +1396,35 @@ public struct PriceHistoryChartView: View {
                         .scaledFont(size: 8.5, weight: .bold)
                         .foregroundStyle(Color.white)
                         .frame(width: 18, height: 18)
-                        .background(Circle().fill(Color(hex: "#F59E0B")).allowsHitTesting(false))
+                        .background(Circle().fill(Self.clearBadgeColor).allowsHitTesting(false))
                         .shadow(color: Color.black.opacity(0.28), radius: 3, x: 0, y: 1)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .help("Clear target price alert")
                 .onHover { hovering in
-                    interaction.isHoveringTargetClearButton = hovering
+                    if interaction.isHoveringTargetClearButton != hovering {
+                        interaction.isHoveringTargetClearButton = hovering
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.trailing, 14)
                 .offset(y: clampedY - 9)
             }
 
-            if let hovered = hoveredPoint {
+            if let hovered = snapshot.hoveredPoint {
+                let extras = hoveredExtraValues(for: snapshot)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(Self.scrubDateFormatter.string(from: hovered.date))
                         .scaledFont(size: 10, design: .monospaced)
                         .foregroundStyle(Color.secondary)
-                    Text(CurrencyFormatter.formatCents(Int((hovered.price * 100).rounded()), currency: item.currency))
+                    Text(CurrencyFormatter.formatCents(hovered.priceCents, currency: item.currency))
                         .scaledFont(size: 13, weight: .bold, design: .rounded)
-                    ForEach(hoveredExtraValues, id: \.id) { extra in
+                        .foregroundStyle(darkGraph ? Color.white : Self.lightSlateColor)
+                    ForEach(extras, id: \.id) { extra in
                         HStack(spacing: 4) {
                             Circle()
-                                .fill(Color(hex: extra.colorHex))
+                                .fill(extra.color)
                                 .frame(width: 5.5, height: 5.5)
                             Text(extra.name)
                                 .scaledFont(size: 9.5)
@@ -1228,12 +1432,26 @@ public struct PriceHistoryChartView: View {
                                 .lineLimit(1)
                             Text(extra.formatted)
                                 .scaledFont(size: 9.5, weight: .semibold, design: .rounded)
+                                .foregroundStyle(darkGraph ? Color.white : Self.lightSlateColor)
                         }
                     }
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .glassPopover(cornerRadius: 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(darkGraph ? Self.darkTooltipFill : Self.lightTooltipFill)
+                        .allowsHitTesting(false)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(
+                            darkGraph ? Color.white.opacity(0.14) : Self.lightSlateColor.opacity(0.12),
+                            lineWidth: 0.75
+                        )
+                        .allowsHitTesting(false)
+                )
+                .shadow(color: Color.black.opacity(darkGraph ? 0.30 : 0.10), radius: 6, y: 3)
                 .padding(8)
                 .allowsHitTesting(false)
             }
@@ -1242,7 +1460,7 @@ public struct PriceHistoryChartView: View {
 
     // MARK: - Interactive Legend & Inline Add Source
 
-    private var legendSection: some View {
+    private func legendSection(snapshot: ChartRenderSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             LegendFlowLayout(horizontalSpacing: 7, verticalSpacing: 6) {
                 staticLegendChip(
@@ -1251,7 +1469,7 @@ public struct PriceHistoryChartView: View {
                     color: accent.primary
                 )
 
-                if let targetCents = displayedTargetPriceCents, targetCents > 0 {
+                if let targetCents = snapshot.displayedTargetPriceCents, targetCents > 0 {
                     staticLegendChip(
                         title: "Target",
                         priceText: CurrencyFormatter.formatCents(targetCents, currency: item.currency),
@@ -1273,7 +1491,7 @@ public struct PriceHistoryChartView: View {
 
                 Button {
                     interaction.isAddSourceOpen.toggle()
-                    if !interaction.isAddSourceOpen {
+                    if !interaction.isAddSourceOpen && !interaction.newSourceURL.isEmpty {
                         interaction.newSourceURL = ""
                     }
                 } label: {
@@ -1456,7 +1674,9 @@ public struct PriceHistoryChartView: View {
         )
         .onHover { hovering in
             if hovering {
-                interaction.hoveredSourceId = src.id
+                if interaction.hoveredSourceId != src.id {
+                    interaction.hoveredSourceId = src.id
+                }
             } else if interaction.hoveredSourceId == src.id {
                 interaction.hoveredSourceId = nil
             }
@@ -1488,7 +1708,9 @@ public struct PriceHistoryChartView: View {
         .frame(height: 12)
         .contentShape(Rectangle())
         .onHover { hovering in
-            interaction.isHoveringResizeHandle = hovering
+            if interaction.isHoveringResizeHandle != hovering {
+                interaction.isHoveringResizeHandle = hovering
+            }
         }
         .onTapGesture(count: 2) {
             viewModel.updateSettings { $0.chartHeight = Self.defaultChartHeight }
@@ -1497,15 +1719,22 @@ public struct PriceHistoryChartView: View {
             DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
                     if interaction.liveChartHeight == nil {
-                        interaction.resizeStartHeight = currentChartHeight
+                        interaction.resizeStartHeight = CGFloat(viewModel.settings.chartHeight)
                     }
-                    let proposed = interaction.resizeStartHeight + value.translation.height
-                    interaction.liveChartHeight = min(Self.maxChartHeight, max(Self.minChartHeight, proposed))
+                    let unscaledDelta = value.translation.height / max(0.5, uiScale)
+                    let proposed = min(Self.maxChartHeight, max(Self.minChartHeight, interaction.resizeStartHeight + unscaledDelta))
+                    if let current = interaction.liveChartHeight {
+                        if abs(current - proposed) >= 1 {
+                            interaction.liveChartHeight = proposed
+                        }
+                    } else {
+                        interaction.liveChartHeight = proposed
+                    }
                 }
                 .onEnded { _ in
-                    let finalHeight = currentChartHeight
+                    let finalLogical = interaction.liveChartHeight ?? CGFloat(viewModel.settings.chartHeight)
                     interaction.liveChartHeight = nil
-                    viewModel.updateSettings { $0.chartHeight = Int(finalHeight.rounded()) }
+                    viewModel.updateSettings { $0.chartHeight = Int(finalLogical.rounded()) }
                 }
         )
         .help("Drag to resize chart height (double-click to reset)")
@@ -1513,13 +1742,18 @@ public struct PriceHistoryChartView: View {
 
     // MARK: - Helpers
 
-    private func applyZoomDelta(_ delta: Double) {
+    private func applyZoomDelta(_ delta: Double, baseDomain: ClosedRange<Date>) {
         let nextZoom = max(Self.minZoom, min(Self.maxZoom, interaction.zoomFactor + delta))
+        guard abs(nextZoom - interaction.zoomFactor) >= 0.0005 else { return }
         interaction.zoomFactor = nextZoom
+        let nextPan: TimeInterval
         if nextZoom <= Self.minZoom + 0.001 {
-            interaction.panOffsetX = 0
+            nextPan = 0
         } else {
-            interaction.panOffsetX = clampedPanOffset(interaction.panOffsetX, zoom: nextZoom)
+            nextPan = clampedPanOffset(interaction.panOffsetX, baseDomain: baseDomain, zoom: nextZoom)
+        }
+        if abs(nextPan - interaction.panOffsetX) > 0.5 {
+            interaction.panOffsetX = nextPan
         }
     }
 
