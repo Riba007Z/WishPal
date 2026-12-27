@@ -299,13 +299,13 @@ final class ProductSearchServiceTests: XCTestCase {
         """
 
         let results = ProductSearchService.parseKleinanzeigenSearchHtml(html, query: "macbook pro 14 m3")
-        XCTAssertEqual(results.count, 4)
+        XCTAssertEqual(results.count, 3)
 
         let byTitle = Dictionary(uniqueKeysWithValues: results.map { ($0.title, $0) })
         XCTAssertEqual(byTitle["MacBook Pro 14 M3 Pro 18GB"]?.priceCents, 180000)
         XCTAssertEqual(byTitle["MacBook Pro 14 M3 16GB"]?.priceCents, 180000)
         XCTAssertEqual(byTitle["MacBook Pro 14 M3 Space Black"]?.priceCents, 180000)
-        XCTAssertNil(byTitle["MacBook Pro 14 M3 Only Date"]?.priceCents)
+        XCTAssertNil(byTitle["MacBook Pro 14 M3 Only Date"])
     }
 
     func testDeduplicateAndRankAndStoreBalancing() {

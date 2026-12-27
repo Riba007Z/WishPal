@@ -3,17 +3,23 @@ import Foundation
 import XCTest
 
 private final class TradeInnRedirectStubProtocol: URLProtocol, @unchecked Sendable {
-    static let lock = NSLock()
-    static var requestedURLs: [String] = []
+    private static let lock = NSLock()
+    private static var requestedURLs: [String] = []
+
+    static func reset() {
+        lock.withLock { requestedURLs = [] }
+    }
+
+    static func snapshot() -> [String] {
+        lock.withLock { requestedURLs }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         let url = request.url!
-        Self.lock.lock()
-        Self.requestedURLs.append(url.absoluteString)
-        Self.lock.unlock()
+        Self.lock.withLock { Self.requestedURLs.append(url.absoluteString) }
 
         if url.host == "tradeinn.com" {
             let redirect = HTTPURLResponse(
@@ -188,9 +194,7 @@ final class ShopProviderTests: XCTestCase {
     }
 
     func testUniversalFetchUpgradesHttpsToHttpRedirectAndSucceeds() async {
-        TradeInnRedirectStubProtocol.lock.lock()
-        TradeInnRedirectStubProtocol.requestedURLs = []
-        TradeInnRedirectStubProtocol.lock.unlock()
+        TradeInnRedirectStubProtocol.reset()
 
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [TradeInnRedirectStubProtocol.self]
@@ -202,9 +206,7 @@ final class ShopProviderTests: XCTestCase {
         XCTAssertEqual(result.currentPriceCents, 34900)
         XCTAssertEqual(result.currency, "EUR")
 
-        TradeInnRedirectStubProtocol.lock.lock()
-        let seen = TradeInnRedirectStubProtocol.requestedURLs
-        TradeInnRedirectStubProtocol.lock.unlock()
+        let seen = TradeInnRedirectStubProtocol.snapshot()
         XCTAssertEqual(seen, [
             "https://tradeinn.com/snowinn/en/elan/140000001/p",
             "https://www.tradeinn.com/snowinn/en/elan/140000001/p"
