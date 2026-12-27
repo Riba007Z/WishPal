@@ -1,5 +1,51 @@
 @testable import DiscountReminderCore
+import Foundation
 import XCTest
+
+private final class TradeInnRedirectStubProtocol: URLProtocol, @unchecked Sendable {
+    static let lock = NSLock()
+    static var requestedURLs: [String] = []
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let url = request.url!
+        Self.lock.lock()
+        Self.requestedURLs.append(url.absoluteString)
+        Self.lock.unlock()
+
+        if url.host == "tradeinn.com" {
+            let redirect = HTTPURLResponse(
+                url: url,
+                statusCode: 301,
+                httpVersion: nil,
+                headerFields: ["Location": "http://www.tradeinn.com/snowinn/en/elan/140000001/p"]
+            )!
+            client?.urlProtocol(self, didReceive: redirect, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data())
+            client?.urlProtocolDidFinishLoading(self)
+        } else {
+            let ok = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/html; charset=utf-8"]
+            )!
+            let html = """
+            <html>
+              <head><title>Elan Playmaker 101</title></head>
+              <body><input type="hidden" id="precio_producto_euros" value="349.00" /></body>
+            </html>
+            """.data(using: .utf8)!
+            client?.urlProtocol(self, didReceive: ok, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: html)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
+}
 
 final class ShopProviderTests: XCTestCase {
     func testAmazonAsinExtractionAndCanonicalURL() {
@@ -108,5 +154,60 @@ final class ShopProviderTests: XCTestCase {
         XCTAssertEqual(result.currentPriceCents, 14950)
         XCTAssertEqual(result.currency, "EUR")
         XCTAssertEqual(result.imageUrl, "https://cdn.shop.example/jacket.jpg")
+    }
+
+    func testUniversalTradeInnHiddenInputPriceParsing() {
+        let provider = UniversalShopProvider()
+        let pageURL = URL(string: "https://www.tradeinn.com/snowinn/en/elan-playmaker-101/140000001/p")!
+
+        let htmlIdFirst = """
+        <html>
+          <head><title>Elan Playmaker 101 Skis</title></head>
+          <body>
+            <input type="hidden" id="precio_producto_euros" value="319.99" />
+          </body>
+        </html>
+        """
+        let r1 = provider.parseHTML(htmlIdFirst, pageURL: pageURL)
+        XCTAssertTrue(r1.isSuccess)
+        XCTAssertEqual(r1.currentPriceCents, 31999)
+        XCTAssertEqual(r1.currency, "EUR")
+
+        let htmlValueFirst = """
+        <html>
+          <head><title>Elan Playmaker 101 Skis</title></head>
+          <body>
+            <input type="hidden" value="279,50" id="precio_producto_euros" />
+          </body>
+        </html>
+        """
+        let r2 = provider.parseHTML(htmlValueFirst, pageURL: pageURL)
+        XCTAssertTrue(r2.isSuccess)
+        XCTAssertEqual(r2.currentPriceCents, 27950)
+        XCTAssertEqual(r2.currency, "EUR")
+    }
+
+    func testUniversalFetchUpgradesHttpsToHttpRedirectAndSucceeds() async {
+        TradeInnRedirectStubProtocol.lock.lock()
+        TradeInnRedirectStubProtocol.requestedURLs = []
+        TradeInnRedirectStubProtocol.lock.unlock()
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TradeInnRedirectStubProtocol.self]
+        let session = URLSession(configuration: config)
+        let provider = UniversalShopProvider(session: session)
+
+        let result = await provider.fetchProduct(url: URL(string: "https://tradeinn.com/snowinn/en/elan/140000001/p")!)
+        XCTAssertTrue(result.isSuccess)
+        XCTAssertEqual(result.currentPriceCents, 34900)
+        XCTAssertEqual(result.currency, "EUR")
+
+        TradeInnRedirectStubProtocol.lock.lock()
+        let seen = TradeInnRedirectStubProtocol.requestedURLs
+        TradeInnRedirectStubProtocol.lock.unlock()
+        XCTAssertEqual(seen, [
+            "https://tradeinn.com/snowinn/en/elan/140000001/p",
+            "https://www.tradeinn.com/snowinn/en/elan/140000001/p"
+        ])
     }
 }

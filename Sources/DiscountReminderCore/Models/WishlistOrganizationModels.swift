@@ -6,19 +6,22 @@ public struct ItemGroup: Identifiable, Codable, Hashable, Sendable {
     public var createdUtc: Date
     public var excludeFromTotal: Bool
     public var colorHex: String
+    public var sortOrder: Int
 
     public init(
         id: Int64 = 0,
         name: String,
         createdUtc: Date = Date(),
         excludeFromTotal: Bool = false,
-        colorHex: String = "#0A84FF"
+        colorHex: String = "#0A84FF",
+        sortOrder: Int = 0
     ) {
         self.id = id
         self.name = name
         self.createdUtc = createdUtc
         self.excludeFromTotal = excludeFromTotal
         self.colorHex = colorHex
+        self.sortOrder = sortOrder
     }
 
     public static let paletteHexes: [String] = [
@@ -120,6 +123,7 @@ public struct SourcePricePoint: Identifiable, Codable, Hashable, Sendable {
 
 public enum WishlistSortOption: String, CaseIterable, Codable, Sendable, Identifiable {
     case recentlyAdded = "RecentlyAdded"
+    case custom = "Custom"
     case priorityHighToLow = "PriorityHighToLow"
     case priorityLowToHigh = "PriorityLowToHigh"
     case nameAsc = "NameAsc"
@@ -133,6 +137,7 @@ public enum WishlistSortOption: String, CaseIterable, Codable, Sendable, Identif
     public var displayName: String {
         switch self {
         case .recentlyAdded: return "Recently Added"
+        case .custom: return "Custom Order"
         case .priorityHighToLow: return "Priority (High → Low)"
         case .priorityLowToHigh: return "Priority (Low → High)"
         case .nameAsc: return "Name (A → Z)"

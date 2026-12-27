@@ -115,17 +115,17 @@ private final class WebViewController: ObservableObject {
         })();
         """
 
-        webView.evaluateJavaScript(js) { value, error in
+        webView.evaluateJavaScript(js) { [weak self] value, error in
             if let error {
                 DispatchQueue.main.async {
-                    self.statusText = "Capture failed: \(error.localizedDescription)"
+                    self?.statusText = "Capture failed: \(error.localizedDescription)"
                 }
                 return
             }
             guard let dict = value as? [String: Any],
                   let url = dict["url"] as? String else {
                 DispatchQueue.main.async {
-                    self.statusText = "Could not read page contents."
+                    self?.statusText = "Could not read page contents."
                 }
                 return
             }
@@ -136,6 +136,7 @@ private final class WebViewController: ObservableObject {
             let ean = dict["ean"] as? String
 
             DispatchQueue.main.async {
+                guard let self else { return }
                 guard let priceCents, priceCents > 0, !title.isEmpty else {
                     self.statusText = "No price detected on this page yet. Open a product page and retry."
                     return
@@ -175,28 +176,46 @@ private struct WebViewRepresentable: NSViewRepresentable {
 
     func updateNSView(_ nsView: WKWebView, context: Context) {}
 
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        nsView.stopLoading()
+        nsView.navigationDelegate = nil
+        nsView.uiDelegate = nil
+        nsView.configuration.userContentController.removeAllUserScripts()
+        nsView.loadHTMLString("", baseURL: nil)
+        coordinator.controller?.webView = nil
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate {
-        let controller: WebViewController
+        weak var controller: WebViewController?
         init(controller: WebViewController) { self.controller = controller }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            controller.isLoading = true
-            controller.currentURLString = webView.url?.absoluteString ?? controller.currentURLString
+            controller?.isLoading = true
+            if let current = webView.url?.absoluteString {
+                controller?.currentURLString = current
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            controller.isLoading = false
-            controller.currentURLString = webView.url?.absoluteString ?? controller.currentURLString
-            controller.canGoBack = webView.canGoBack
-            controller.canGoForward = webView.canGoForward
+            controller?.isLoading = false
+            if let current = webView.url?.absoluteString {
+                controller?.currentURLString = current
+            }
+            controller?.canGoBack = webView.canGoBack
+            controller?.canGoForward = webView.canGoForward
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            controller.isLoading = false
+            controller?.isLoading = false
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            controller.isLoading = false
+            controller?.isLoading = false
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            controller?.isLoading = false
+            controller?.statusText = "Browser process restarted — click reload to retry."
         }
     }
 }

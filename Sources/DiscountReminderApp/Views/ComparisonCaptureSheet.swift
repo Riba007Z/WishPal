@@ -129,28 +129,47 @@ private struct ComparisonWebViewRepresentable: NSViewRepresentable {
 
     func updateNSView(_ nsView: WKWebView, context: Context) {}
 
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        nsView.stopLoading()
+        nsView.navigationDelegate = nil
+        nsView.uiDelegate = nil
+        nsView.configuration.userContentController.removeAllUserScripts()
+        nsView.loadHTMLString("", baseURL: nil)
+        coordinator.controller?.webView = nil
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate {
-        let controller: ComparisonWebViewController
+        weak var controller: ComparisonWebViewController?
         init(controller: ComparisonWebViewController) { self.controller = controller }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            controller.isLoading = true
-            controller.currentURLString = webView.url?.absoluteString ?? controller.currentURLString
+            controller?.isLoading = true
+            if let current = webView.url?.absoluteString {
+                controller?.currentURLString = current
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            controller.isLoading = false
-            controller.currentURLString = webView.url?.absoluteString ?? controller.currentURLString
-            controller.canGoBack = webView.canGoBack
-            controller.canGoForward = webView.canGoForward
+            controller?.isLoading = false
+            if let current = webView.url?.absoluteString {
+                controller?.currentURLString = current
+            }
+            controller?.canGoBack = webView.canGoBack
+            controller?.canGoForward = webView.canGoForward
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            controller.isLoading = false
+            controller?.isLoading = false
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            controller.isLoading = false
+            controller?.isLoading = false
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            controller?.isLoading = false
+            controller?.isError = true
+            controller?.statusText = "Browser process restarted — click reload to retry."
         }
     }
 }

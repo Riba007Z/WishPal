@@ -93,6 +93,9 @@ final class ComparisonAndIntegrationsTests: XCTestCase {
         XCTAssertEqual(ComparisonPageOfferParser.extractEmbeddedPriceCents("279,99 €"), 27999)
         XCTAssertEqual(ComparisonPageOfferParser.extractEmbeddedPriceCents("1.299,00 EUR"), 129900)
         XCTAssertEqual(ComparisonPageOfferParser.extractEmbeddedPriceCents("Cena 49,90 € z DDV"), 4990)
+        XCTAssertEqual(ComparisonPageOfferParser.extractEmbeddedPriceCents("11.12.2026 — 249,00 €"), 24900)
+        XCTAssertNil(ComparisonPageOfferParser.extractEmbeddedPriceCents("Posted 11.12.2026"))
+        XCTAssertNil(ComparisonPageOfferParser.extractEmbeddedPriceCents("1.800 € VB"))
         XCTAssertNil(ComparisonPageOfferParser.extractEmbeddedPriceCents("Dostava 4,99 €"))
         XCTAssertNil(ComparisonPageOfferParser.extractEmbeddedPriceCents("Versand 5,90 €"))
         XCTAssertNil(ComparisonPageOfferParser.extractEmbeddedPriceCents("Shipping $9.99"))
@@ -289,7 +292,7 @@ final class ComparisonAndIntegrationsTests: XCTestCase {
 
     func testAppLoggerLogsDirectoryAndWrite() {
         let path = AppLogger.logsDirectoryURL.path
-        XCTAssertTrue(path.hasSuffix("DiscountReminder/logs"))
+        XCTAssertTrue(path.hasSuffix("WishPal/logs"))
         AppLogger.info("ComparisonAndIntegrationsTests smoke test")
     }
 }

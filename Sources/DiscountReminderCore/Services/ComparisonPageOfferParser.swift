@@ -2,7 +2,8 @@ import Foundation
 
 public enum ComparisonPageOfferParser {
     private static let shippingKeywords = ["dostav", "poštnin", "postnin", "versand", "shipping"]
-    private static let embeddedPricePattern = #"(\d{1,3}(?:[.\s\u00A0\u202F]\d{3})*,\d{2}|\d{1,3}(?:,\d{3})*\.\d{2}|\d+[.,]\d{2})"#
+    private static let datePattern = #"\b\d{1,2}\.\d{1,2}\.\d{2,4}\b"#
+    private static let embeddedPricePattern = #"(\d{1,3}(?:[.\s\u00A0\u202F]\d{3})*,\d{2}|\d{1,3}(?:,\d{3})*\.\d{2}|\d+[.,]\d{2})(?!\d)"#
 
     public static func parseOffers(
         html: String,
@@ -48,19 +49,30 @@ public enum ComparisonPageOfferParser {
 
     public static func extractEmbeddedPriceCents(_ raw: String?) -> Int? {
         guard let raw else { return nil }
-        let trimmed = raw
+        let normalizedSpaces = raw
             .replacingOccurrences(of: "\u{00A0}", with: " ")
             .replacingOccurrences(of: "\u{202F}", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !normalizedSpaces.isEmpty else { return nil }
 
-        let lower = trimmed.lowercased()
+        let lower = normalizedSpaces.lowercased()
         for keyword in shippingKeywords where lower.contains(keyword) {
             return nil
         }
 
-        // Check clean standalone price strings first (e.g. "279,99 €", "1.299,00", "49.90")
-        let stripped = trimmed
+        // Strip dates like "11.12.2026" before inspecting for prices
+        let sanitized: String
+        if let dateRegex = try? NSRegularExpression(pattern: datePattern) {
+            let range = NSRange(normalizedSpaces.startIndex..., in: normalizedSpaces)
+            sanitized = dateRegex.stringByReplacingMatches(in: normalizedSpaces, range: range, withTemplate: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            sanitized = normalizedSpaces
+        }
+        guard !sanitized.isEmpty else { return nil }
+
+        // Check clean standalone price strings first (e.g. "279,99 €", "1.299,00", "49.90", "1.800 €")
+        let stripped = sanitized
             .replacingOccurrences(of: "EUR", with: "", options: .caseInsensitive)
             .replacingOccurrences(of: "USD", with: "", options: .caseInsensitive)
             .replacingOccurrences(of: "GBP", with: "", options: .caseInsensitive)
@@ -78,15 +90,15 @@ public enum ComparisonPageOfferParser {
             return PriceParser.tryParseToCents(stripped)
         }
 
-        // Extract embedded decimal price token from longer text (avoids matching IDs/quantities)
+        // Extract embedded decimal price token from longer text (avoids matching IDs/quantities/thousands-only)
         if let regex = try? NSRegularExpression(pattern: embeddedPricePattern),
-           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let match = regex.firstMatch(in: sanitized, range: NSRange(sanitized.startIndex..., in: sanitized)),
            match.numberOfRanges > 1,
-           let range = Range(match.range(at: 1), in: trimmed) {
-            return PriceParser.tryParseToCents(String(trimmed[range]))
+           let range = Range(match.range(at: 1), in: sanitized) {
+            return PriceParser.tryParseToCents(String(sanitized[range]))
         }
 
-        return PriceParser.tryParseToCents(trimmed)
+        return nil
     }
 
     // MARK: - 1. JSON-LD

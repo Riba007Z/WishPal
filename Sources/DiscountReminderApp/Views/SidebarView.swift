@@ -8,6 +8,8 @@ private final class SidebarUIState: ObservableObject {
     @Published var collapsedGroupIds: Set<Int64> = []
     @Published var isFavoritesDropTargeted: Bool = false
     @Published var targetedGroupId: Int64? = nil
+    @Published var targetedItemId: Int64? = nil
+    @Published var isUngroupedDropTargeted: Bool = false
 
     @Published var isCreatingGroup: Bool = false
     @Published var newGroupName: String = ""
@@ -605,25 +607,71 @@ public struct SidebarView: View {
                     }
                 }
 
-                // Ungrouped Items Section
-                if !ungroupedItems.isEmpty {
+                // Ungrouped Items Section / Drop Target to remove from group
+                if !ungroupedItems.isEmpty || (!isSearching && !viewModel.groups.isEmpty) {
+                    let isUngroupedTargeted = uiState.isUngroupedDropTargeted
                     VStack(spacing: 6) {
                         HStack(spacing: 6) {
                             Image(systemName: "tray")
                                 .scaledFont(size: 10, weight: .semibold)
-                                .foregroundStyle(Color.secondary)
+                                .foregroundStyle(isUngroupedTargeted ? accent.primary : Color.secondary)
                             Text("UNGROUPED")
                                 .scaledFont(size: 9.5, weight: .bold)
-                                .foregroundStyle(Color.secondary)
+                                .foregroundStyle(isUngroupedTargeted ? accent.primary : Color.secondary)
                             countBadge(ungroupedItems.count)
                             Spacer()
+                            if isUngroupedTargeted {
+                                Text("Drop to ungroup")
+                                    .scaledFont(size: 9.5, weight: .semibold)
+                                    .foregroundStyle(accent.primary)
+                            }
                         }
                         .padding(.horizontal, 6)
                         .padding(.top, 4)
 
-                        ForEach(ungroupedItems) { item in
-                            sidebarItemRow(item)
+                        if ungroupedItems.isEmpty {
+                            Text(isUngroupedTargeted ? "Release to remove from group" : "Drop item here to ungroup")
+                                .scaledFont(size: 10, weight: isUngroupedTargeted ? .semibold : .regular)
+                                .foregroundStyle(isUngroupedTargeted ? accent.primary : Color.secondary.opacity(0.70))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(isUngroupedTargeted ? accent.soft : Color.primary.opacity(0.03))
+                                        .allowsHitTesting(false)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(
+                                            isUngroupedTargeted ? accent.primary : Color.primary.opacity(0.10),
+                                            style: StrokeStyle(lineWidth: isUngroupedTargeted ? 1.4 : 0.75, dash: [4, 3])
+                                        )
+                                        .allowsHitTesting(false)
+                                )
+                        } else {
+                            ForEach(ungroupedItems) { item in
+                                sidebarItemRow(item, sourceGroupId: nil)
+                            }
                         }
+                    }
+                    .padding(isUngroupedTargeted && !ungroupedItems.isEmpty ? 4 : 0)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(isUngroupedTargeted && !ungroupedItems.isEmpty ? accent.soft.opacity(0.55) : Color.clear)
+                            .allowsHitTesting(false)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(
+                                isUngroupedTargeted && !ungroupedItems.isEmpty ? accent.primary : Color.clear,
+                                style: StrokeStyle(lineWidth: 1.2, dash: [4, 3])
+                            )
+                            .allowsHitTesting(false)
+                    )
+                    .dropDestination(for: String.self) { dropped, _ in
+                        handleUngroupedDrop(dropped)
+                    } isTargeted: { targeted in
+                        uiState.isUngroupedDropTargeted = targeted
                     }
                 }
             }
@@ -666,6 +714,7 @@ public struct SidebarView: View {
                             ? LiquidGlass.appleAmber.opacity(0.22)
                             : Color.primary.opacity(0.06)
                     )
+                    .allowsHitTesting(false)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -676,6 +725,7 @@ public struct SidebarView: View {
                             dash: favoriteItems.isEmpty && !isTargeted ? [4, 3] : []
                         )
                     )
+                    .allowsHitTesting(false)
             )
             .contentShape(Rectangle())
             .onTapGesture {
@@ -694,7 +744,7 @@ public struct SidebarView: View {
             if uiState.isFavoritesExpanded && !favoriteItems.isEmpty {
                 VStack(spacing: 5) {
                     ForEach(favoriteItems) { item in
-                        sidebarItemRow(item)
+                        sidebarItemRow(item, sourceGroupId: nil)
                     }
                 }
                 .padding(.leading, 10)
@@ -783,6 +833,7 @@ public struct SidebarView: View {
                         Spacer(minLength: 4)
                     }
                     .contentShape(Rectangle())
+                    .draggable(makeGroupDragPayload(groupId: group.id))
                     .onTapGesture {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             uiState.toggleGroupExpanded(group.id)
@@ -894,10 +945,19 @@ public struct SidebarView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 6)
                         .padding(.leading, 10)
+                        .dropDestination(for: String.self) { dropped, _ in
+                            handleGroupDrop(dropped, toGroupId: group.id)
+                        } isTargeted: { targeted in
+                            if targeted {
+                                uiState.targetedGroupId = group.id
+                            } else if uiState.targetedGroupId == group.id {
+                                uiState.targetedGroupId = nil
+                            }
+                        }
                 } else {
                     VStack(spacing: 5) {
                         ForEach(items) { item in
-                            sidebarItemRow(item)
+                            sidebarItemRow(item, sourceGroupId: group.id)
                         }
                     }
                     .padding(.leading, 10)
@@ -919,14 +979,50 @@ public struct SidebarView: View {
         uiState.cancelRename()
     }
 
+    // MARK: - Typed Drag & Drop Payloads
+
+    private enum SidebarDragPayload {
+        case item(id: Int64, sourceGroupId: Int64?)
+        case group(id: Int64)
+    }
+
+    private func makeItemDragPayload(itemId: Int64, sourceGroupId: Int64?) -> String {
+        "item:\(itemId):\(sourceGroupId.map(String.init) ?? "none")"
+    }
+
+    private func makeGroupDragPayload(groupId: Int64) -> String {
+        "group:\(groupId)"
+    }
+
+    private func parseDragPayload(_ raw: String) -> SidebarDragPayload? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("item:") {
+            let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+            if parts.count >= 2, let id = Int64(parts[1]) {
+                let srcGroup: Int64? = (parts.count >= 3 && parts[2] != "none") ? Int64(parts[2]) : nil
+                return .item(id: id, sourceGroupId: srcGroup)
+            }
+            return nil
+        }
+        if trimmed.hasPrefix("group:") {
+            let idStr = trimmed.dropFirst("group:".count)
+            if let gid = Int64(idStr) {
+                return .group(id: gid)
+            }
+            return nil
+        }
+        if let legacyId = Int64(trimmed) {
+            return .item(id: legacyId, sourceGroupId: nil)
+        }
+        return nil
+    }
+
     private func handleFavoriteDrop(_ dropped: [String]) -> Bool {
         var handled = false
         for raw in dropped {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let itemId = Int64(trimmed) {
-                viewModel.favoriteItemByDrop(itemId: itemId)
-                handled = true
-            }
+            guard case .item(let itemId, _) = parseDragPayload(raw) else { continue }
+            viewModel.favoriteItemByDrop(itemId: itemId)
+            handled = true
         }
         if handled {
             uiState.isFavoritesExpanded = true
@@ -936,15 +1032,50 @@ public struct SidebarView: View {
 
     private func handleGroupDrop(_ dropped: [String], toGroupId groupId: Int64) -> Bool {
         var handled = false
+        var shouldExpand = false
         for raw in dropped {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let itemId = Int64(trimmed) {
-                viewModel.assignItemByDrop(itemId: itemId, toGroupId: groupId)
+            guard let payload = parseDragPayload(raw) else { continue }
+            switch payload {
+            case .group(let draggedGroupId):
+                if draggedGroupId != groupId {
+                    viewModel.reorderGroup(draggedGroupId: draggedGroupId, targetGroupId: groupId)
+                    handled = true
+                }
+            case .item(let itemId, let sourceGroupId):
+                viewModel.assignItemByDrop(itemId: itemId, toGroupId: groupId, sourceGroupId: sourceGroupId)
                 handled = true
+                shouldExpand = true
             }
         }
-        if handled {
+        if shouldExpand {
             uiState.collapsedGroupIds.remove(groupId)
+        }
+        return handled
+    }
+
+    private func handleUngroupedDrop(_ dropped: [String]) -> Bool {
+        var handled = false
+        for raw in dropped {
+            guard case .item(let itemId, let sourceGroupId) = parseDragPayload(raw),
+                  let gid = sourceGroupId else { continue }
+            viewModel.removeItemFromGroup(itemId: itemId, groupId: gid)
+            handled = true
+        }
+        return handled
+    }
+
+    private func handleItemRowDrop(_ dropped: [String], onto targetItem: TrackedItem, targetGroupId: Int64?) -> Bool {
+        var handled = false
+        for raw in dropped {
+            guard case .item(let draggedItemId, let sourceGroupId) = parseDragPayload(raw) else { continue }
+            guard draggedItemId != targetItem.id else { continue }
+            viewModel.reorderItem(
+                draggedItemId: draggedItemId,
+                targetItemId: targetItem.id,
+                sourceGroupId: sourceGroupId,
+                targetGroupId: targetGroupId
+            )
+            handled = true
         }
         return handled
     }
@@ -1002,9 +1133,10 @@ public struct SidebarView: View {
 
     // MARK: - Sidebar Item Row
 
-    private func sidebarItemRow(_ item: TrackedItem) -> some View {
+    private func sidebarItemRow(_ item: TrackedItem, sourceGroupId: Int64? = nil) -> some View {
         let isSelected = viewModel.selectedItemId == item.id
         let isBulkChecked = viewModel.selectedBulkIds.contains(item.id)
+        let isDropTarget = uiState.targetedItemId == item.id
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 9) {
@@ -1098,7 +1230,7 @@ public struct SidebarView: View {
                 }
             }
             .contentShape(Rectangle())
-            .draggable(String(item.id))
+            .draggable(makeItemDragPayload(itemId: item.id, sourceGroupId: sourceGroupId))
             .onTapGesture {
                 if viewModel.isMultiSelectMode {
                     viewModel.toggleBulkSelection(item.id)
@@ -1172,11 +1304,42 @@ public struct SidebarView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(
-                    isSelected ? accent.primary.opacity(0.72) : Color.primary.opacity(0.08),
-                    lineWidth: isSelected ? 1.1 : 0.75
+                    isDropTarget
+                        ? accent.primary
+                        : (isSelected ? accent.primary.opacity(0.72) : Color.primary.opacity(0.08)),
+                    lineWidth: isDropTarget ? 1.5 : (isSelected ? 1.1 : 0.75)
                 )
                 .allowsHitTesting(false)
         )
+        .overlay(alignment: .leading) {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(accent.primary)
+                    .frame(width: 3)
+                    .padding(.vertical, 6)
+                    .padding(.leading, 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .top) {
+            if isDropTarget {
+                Capsule()
+                    .fill(accent.primary)
+                    .frame(height: 2.5)
+                    .padding(.horizontal, 6)
+                    .offset(y: -2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .dropDestination(for: String.self) { dropped, _ in
+            handleItemRowDrop(dropped, onto: item, targetGroupId: sourceGroupId)
+        } isTargeted: { targeted in
+            if targeted {
+                uiState.targetedItemId = item.id
+            } else if uiState.targetedItemId == item.id {
+                uiState.targetedItemId = nil
+            }
+        }
         .onHover { hovering in
             if hovering {
                 uiState.hoveredItemId = item.id

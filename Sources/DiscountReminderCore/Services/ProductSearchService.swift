@@ -36,7 +36,19 @@ public final class ProductSearchService: @unchecked Sendable {
     )
     private static let tokenRegex = makeRegex(#"[a-z0-9]+"#, options: [.caseInsensitive])
     private static let whitespaceRegex = makeRegex(#"\s+"#)
-    private static let wholeEuroPriceRegex = makeRegex(#"(\d{1,3}(?:\.\d{3})*|\d{1,5})\s*€"#)
+    private static let wholeEuroPriceRegex = makeRegex(#"(\d{1,3}(?:[.\s]\d{3})+|\d{1,5})\s*€"#)
+    private static let kleinanzeigenPriceClassRegex = makeRegex(
+        #"<[a-z0-9]+\b[^>]*class\s*=\s*["'][^"']*price-shipping--price[^"']*["'][^>]*>([\s\S]*?)</[a-z0-9]+>"#,
+        options: [.caseInsensitive]
+    )
+    private static let kleinanzeigenDetailsStrongRegex = makeRegex(
+        #"class\s*=\s*["'][^"']*\baditem-details\b[^"']*["'][^>]*>[\s\S]*?<strong\b[^>]*>([\s\S]*?)</strong>"#,
+        options: [.caseInsensitive]
+    )
+    private static let kleinanzeigenItempropPriceRegex = makeRegex(
+        #"<[a-z0-9]+\b[^>]*itemprop\s*=\s*["']price["'][^>]*>([\s\S]*?)</[a-z0-9]+>"#,
+        options: [.caseInsensitive]
+    )
     private static let embeddedPriceRegex = makeRegex(
         #"(?:(?:€|\$|£|EUR|USD|GBP)\s*(\d{1,3}(?:[.,\u00A0\u202F]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)|(?<!\d)(\d{1,3}(?:[.,\u00A0\u202F]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)\s*(?:€|\$|£|EUR|USD|GBP))"#,
         options: [.caseInsensitive]
@@ -1322,7 +1334,14 @@ public final class ProductSearchService: @unchecked Sendable {
             guard let finalTitle = title, finalTitle.count >= 3 else { continue }
 
             let plainText = HtmlEntityDecoder.stripTags(cardHtml)
-            let priceCents = extractEmbeddedPriceCents(in: plainText) ?? extractWholeEuroPriceCents(in: plainText)
+            let rawPriceElement = firstCaptureGroup(kleinanzeigenPriceClassRegex, in: cardHtml)
+                ?? firstCaptureGroup(kleinanzeigenDetailsStrongRegex, in: cardHtml)
+                ?? firstCaptureGroup(kleinanzeigenItempropPriceRegex, in: cardHtml)
+            let priceText = rawPriceElement.map { HtmlEntityDecoder.stripTags($0) }
+            let priceCents = priceText.flatMap { ComparisonPageOfferParser.extractEmbeddedPriceCents($0) }
+                ?? priceText.flatMap { extractWholeEuroPriceCents(in: $0) }
+                ?? extractWholeEuroPriceCents(in: plainText)
+                ?? ComparisonPageOfferParser.extractEmbeddedPriceCents(plainText)
             guard let finalPrice = priceCents, finalPrice > 0 else { continue }
 
             results.append(ProductSearchCandidate(
@@ -1560,9 +1579,7 @@ public final class ProductSearchService: @unchecked Sendable {
 
     private static func extractWholeEuroPriceCents(in text: String) -> Int? {
         guard let match = firstCaptureGroup(wholeEuroPriceRegex, in: text) else { return nil }
-        let digits = match
-            .replacingOccurrences(of: ".", with: "")
-            .replacingOccurrences(of: " ", with: "")
+        let digits = match.filter(\.isNumber)
         if let euros = Int(digits), euros > 0 {
             return euros * 100
         }

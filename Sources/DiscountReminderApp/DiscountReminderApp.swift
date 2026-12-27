@@ -30,6 +30,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        NotificationCenter.default.post(name: .wishPalAppWillTerminate, object: nil)
+    }
+
     deinit {
         if let closeObserver {
             NotificationCenter.default.removeObserver(closeObserver)
@@ -39,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension Notification.Name {
     static let wishPalAppDidFinishLaunching = Notification.Name("wishPalAppDidFinishLaunching")
+    static let wishPalAppWillTerminate = Notification.Name("wishPalAppWillTerminate")
 }
 
 @main

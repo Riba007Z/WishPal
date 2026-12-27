@@ -351,13 +351,29 @@ public struct SettingsPopoverView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        Text("WishPal \(DashboardViewModel.appVersionDisplay)")
-                            .scaledFont(size: 11)
-                            .foregroundStyle(Color.secondary)
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            Button {
+                                viewModel.tapVersionLabel()
+                            } label: {
+                                Text("WishPal \(DashboardViewModel.appVersionDisplay)")
+                                    .scaledFont(size: 11)
+                                    .foregroundStyle(Color.secondary)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+
+                            if viewModel.isOwnerPreviewEnabled {
+                                Text("PREVIEW")
+                                    .scaledFont(size: 8.5, weight: .bold)
+                                    .foregroundStyle(Color(hex: "#140E08"))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color(hex: "#F59E0B")).allowsHitTesting(false))
+                            }
+                        }
                         Spacer()
                         if let info = viewModel.updateInfo, info.isUpdateAvailable, !viewModel.isDownloadingUpdate {
-                            if info.downloadURL != nil && MacAutoUpdater.isRunningFromAppBundle {
+                            if (info.downloadURL != nil || info.apiAssetURL != nil) && MacAutoUpdater.isRunningFromAppBundle {
                                 Button("Update & Relaunch") {
                                     viewModel.installAvailableUpdate(info)
                                 }
@@ -386,6 +402,66 @@ public struct SettingsPopoverView: View {
                             .scaledFont(size: 10.5)
                             .foregroundStyle(Color.secondary)
                             .lineLimit(2)
+                    }
+
+                    if viewModel.isOwnerPreviewPanelVisible {
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack {
+                                Text("Owner Preview Channel (Maintainers Only)")
+                                    .scaledFont(size: 10.5, weight: .semibold)
+                                    .foregroundStyle(Color(hex: "#F59E0B"))
+                                Spacer()
+                                Button {
+                                    viewModel.closeOwnerPreviewPanel()
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .scaledFont(size: 9.5, weight: .bold)
+                                        .foregroundStyle(Color.secondary)
+                                        .padding(3)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Close")
+                            }
+
+                            if viewModel.isOwnerPreviewEnabled {
+                                Button("Disable Preview Channel") {
+                                    viewModel.disableOwnerPreview()
+                                }
+                                .buttonStyle(AppleGlassButtonStyle())
+                            } else {
+                                SecureField("GitHub token (Contents: Read)", text: $viewModel.ownerPreviewTokenInput)
+                                    .textFieldStyle(.roundedBorder)
+                                    .scaledFont(size: 11)
+                                    .onSubmit {
+                                        Task { await viewModel.verifyAndEnableOwnerPreview() }
+                                    }
+
+                                Button(viewModel.isVerifyingOwnerToken ? "Verifying…" : "Verify & Enable") {
+                                    Task { await viewModel.verifyAndEnableOwnerPreview() }
+                                }
+                                .buttonStyle(ApplePrimaryPillButtonStyle())
+                                .disabled(viewModel.isVerifyingOwnerToken || viewModel.ownerPreviewTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+
+                            if let previewStatus = viewModel.ownerPreviewStatusText, !previewStatus.isEmpty {
+                                Text(previewStatus)
+                                    .scaledFont(size: 10)
+                                    .foregroundStyle(Color.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(hex: "#F59E0B").opacity(0.08))
+                                .allowsHitTesting(false)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color(hex: "#F59E0B").opacity(0.45), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        )
                     }
                 }
 

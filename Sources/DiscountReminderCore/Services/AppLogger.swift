@@ -5,11 +5,7 @@ public enum AppLogger {
     private static let maxLogBytes: UInt64 = 1_000_000
 
     public static var logsDirectoryURL: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-        return appSupport
-            .appendingPathComponent("DiscountReminder", isDirectory: true)
-            .appendingPathComponent("logs", isDirectory: true)
+        AppDataPaths.logsDirectoryURL
     }
 
     public static var logFileURL: URL {

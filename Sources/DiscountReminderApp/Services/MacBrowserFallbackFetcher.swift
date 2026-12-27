@@ -51,32 +51,51 @@ private final class HiddenBrowserFetchSession: NSObject, WKNavigationDelegate {
         super.init()
     }
 
+    deinit {
+        timeoutTask?.cancel()
+        evalTask?.cancel()
+    }
+
+    func cancel() {
+        finish(with: nil)
+    }
+
     func fetch(url: URL) async -> ProductFetchResult? {
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
-
-            let config = WKWebViewConfiguration()
-            config.websiteDataStore = .nonPersistent()
-
-            let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 900), configuration: config)
-            view.navigationDelegate = self
-            view.customUserAgent = userAgent
-            self.webView = view
-
-            self.timeoutTask = Task { @MainActor [weak self] in
-                let delayNs = UInt64((self?.timeoutSeconds ?? 12) * 1_000_000_000)
-                do {
-                    try await Task.sleep(nanoseconds: delayNs)
-                } catch {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
                     return
                 }
-                guard !Task.isCancelled else { return }
-                self?.finish(with: nil)
-            }
+                self.continuation = continuation
 
-            var request = URLRequest(url: url, timeoutInterval: timeoutSeconds)
-            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-            view.load(request)
+                let config = WKWebViewConfiguration()
+                config.websiteDataStore = .nonPersistent()
+
+                let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 900), configuration: config)
+                view.navigationDelegate = self
+                view.customUserAgent = userAgent
+                self.webView = view
+
+                self.timeoutTask = Task { @MainActor [weak self] in
+                    let delayNs = UInt64((self?.timeoutSeconds ?? 12) * 1_000_000_000)
+                    do {
+                        try await Task.sleep(nanoseconds: delayNs)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    self?.finish(with: nil)
+                }
+
+                var request = URLRequest(url: url, timeoutInterval: timeoutSeconds)
+                request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                view.load(request)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
         }
     }
 
@@ -166,8 +185,13 @@ private final class HiddenBrowserFetchSession: NSObject, WKNavigationDelegate {
         evalTask?.cancel()
         evalTask = nil
 
-        webView?.stopLoading()
-        webView?.navigationDelegate = nil
+        if let view = webView {
+            view.stopLoading()
+            view.navigationDelegate = nil
+            view.uiDelegate = nil
+            view.configuration.userContentController.removeAllUserScripts()
+            view.loadHTMLString("", baseURL: nil)
+        }
         webView = nil
 
         let pending = continuation

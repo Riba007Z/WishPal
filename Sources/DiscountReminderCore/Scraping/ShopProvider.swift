@@ -360,31 +360,85 @@ public final class UniversalShopProvider: ShopProvider, @unchecked Sendable {
         resolvedURL.absoluteString
     }
 
+    private final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
     public func fetchProduct(url: URL) async -> ProductFetchResult {
         guard canHandle(url: url) else {
             return .failure(.invalidUrl, "Please enter a valid http/https product URL.")
         }
-        let host = getStoreId(for: url)
-        var req = URLRequest(url: url, timeoutInterval: 20)
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        req.setValue("de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
+
+        let maxManualRedirects = 5
+        let redirectDelegate = RedirectBlockingDelegate()
+        var currentURL = url
+        var finalData: Data?
+        var finalResponse: URLResponse?
 
         do {
-            let (data, response) = try await session.data(for: req)
+            for hop in 0...maxManualRedirects {
+                var req = URLRequest(url: currentURL, timeoutInterval: 20)
+                req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+                req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+                req.setValue("de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
+
+                let (data, response) = try await session.data(for: req, delegate: redirectDelegate)
+
+                if let http = response as? HTTPURLResponse,
+                   [301, 302, 303, 307, 308].contains(http.statusCode),
+                   hop < maxManualRedirects,
+                   let location = http.value(forHTTPHeaderField: "Location")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !location.isEmpty,
+                   var nextURL = URL(string: location, relativeTo: currentURL)?.absoluteURL {
+                    // Upgrade HTTPS -> HTTP redirect downgrades (e.g. tradeinn.com -> http://www.tradeinn.com)
+                    if currentURL.scheme?.lowercased() == "https",
+                       nextURL.scheme?.lowercased() == "http",
+                       var comps = URLComponents(url: nextURL, resolvingAgainstBaseURL: true) {
+                        comps.scheme = "https"
+                        comps.port = nil
+                        if let upgraded = comps.url {
+                            nextURL = upgraded
+                        }
+                    }
+                    currentURL = nextURL
+                    continue
+                }
+
+                finalData = data
+                finalResponse = response
+                break
+            }
+
+            guard let data = finalData, let response = finalResponse else {
+                let host = getStoreId(for: currentURL)
+                return .failure(.networkOrParseError, "Too many redirects from \(host).")
+            }
+
+            let finalURL = response.url ?? currentURL
+            let finalHost = getStoreId(for: finalURL)
+
             if let http = response as? HTTPURLResponse {
                 if http.statusCode == 403 || http.statusCode == 429 || http.statusCode == 503 {
-                    return .failure(.rateLimitedOrBlocked, "\(host) blocked automated access (HTTP \(http.statusCode)). Try Browser Capture.")
+                    return .failure(.rateLimitedOrBlocked, "\(finalHost) blocked automated access (HTTP \(http.statusCode)). Try Browser Capture.")
                 }
                 guard (200...299).contains(http.statusCode) else {
-                    return .failure(.networkOrParseError, "\(host) returned HTTP \(http.statusCode).")
+                    return .failure(.networkOrParseError, "\(finalHost) returned HTTP \(http.statusCode).")
                 }
             }
             guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-                return .failure(.networkOrParseError, "Could not decode response from \(host).")
+                return .failure(.networkOrParseError, "Could not decode response from \(finalHost).")
             }
-            return parseHTML(html, pageURL: response.url ?? url)
+            return parseHTML(html, pageURL: finalURL)
         } catch {
+            let host = getStoreId(for: currentURL)
             return .failure(.networkOrParseError, "Could not reach \(host): \(error.localizedDescription)")
         }
     }
@@ -551,6 +605,22 @@ public final class UniversalShopProvider: ShopProvider, @unchecked Sendable {
                         currency = PriceParser.detectCurrency(in: clean, fallback: currency)
                         break
                     }
+                }
+            }
+        }
+
+        // 4. TradeInn family hidden input fallback (trekkinn, snowinn, bikeinn, runnerinn, etc.)
+        if currentPriceCents == nil {
+            let tradeInnPatterns = [
+                "<input[^>]+id\\s*=\\s*[\"']precio_producto_euros[\"'][^>]+value\\s*=\\s*[\"']([^\"']+)[\"']",
+                "<input[^>]+value\\s*=\\s*[\"']([^\"']+)[\"'][^>]+id\\s*=\\s*[\"']precio_producto_euros[\"']"
+            ]
+            for p in tradeInnPatterns {
+                if let raw = HTMLQueryHelper.firstMatch(pattern: p, in: html),
+                   let cents = PriceParser.tryParseToCents(raw) {
+                    currentPriceCents = cents
+                    currency = "EUR"
+                    break
                 }
             }
         }

@@ -364,6 +364,26 @@ public struct SearchResultsPanel: View {
                 .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
                 .allowsHitTesting(false)
         )
+        .contextMenu {
+            Button {
+                viewModel.trackSearchCandidate(candidate)
+            } label: {
+                Label("Track Item", systemImage: "plus.circle")
+            }
+            .disabled(isTrackingThis)
+
+            Button {
+                viewModel.openInBrowser(candidate.url)
+            } label: {
+                Label("Open on Website", systemImage: "arrow.up.right.square")
+            }
+
+            Button {
+                viewModel.copyToClipboard(candidate.url, label: "Product URL copied")
+            } label: {
+                Label("Copy Product URL", systemImage: "doc.on.doc")
+            }
+        }
     }
 
     private func encodedQuery(_ query: String) -> String {

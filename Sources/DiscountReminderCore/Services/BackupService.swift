@@ -13,10 +13,18 @@ public struct BackupImportResult: Sendable {
 }
 
 public enum BackupService {
+    private struct BackupGroupDetail: Codable {
+        var name: String
+        var colorHex: String?
+        var excludeFromTotal: Bool?
+        var sortOrder: Int?
+    }
+
     private struct BackupDocument: Codable {
         var formatVersion: Int = 1
         var exportedUtc: String
         var groups: [String]
+        var groupDetails: [BackupGroupDetail]?
         var items: [BackupItem]
     }
 
@@ -36,6 +44,7 @@ public enum BackupService {
         var notes: String?
         var category: String
         var isFavorite: Bool
+        var sortOrder: Int?
         var groups: [String]
         var history: [BackupPricePoint]
         var extraSources: [BackupSource]
@@ -69,11 +78,20 @@ public enum BackupService {
             itemsToExport = allItems
         }
 
-        let groupNames: [String]
+        let groupsToExport: [ItemGroup]
         if let onlyGroupId {
-            groupNames = allGroups.filter { $0.id == onlyGroupId }.map(\.name)
+            groupsToExport = allGroups.filter { $0.id == onlyGroupId }
         } else {
-            groupNames = allGroups.map(\.name)
+            groupsToExport = allGroups
+        }
+        let groupNames = groupsToExport.map(\.name)
+        let groupDetails = groupsToExport.map {
+            BackupGroupDetail(
+                name: $0.name,
+                colorHex: $0.colorHex,
+                excludeFromTotal: $0.excludeFromTotal,
+                sortOrder: $0.sortOrder
+            )
         }
 
         var backupItems: [BackupItem] = []
@@ -113,6 +131,7 @@ public enum BackupService {
                 notes: item.notes,
                 category: item.category.rawValue,
                 isFavorite: item.isFavorite,
+                sortOrder: item.sortOrder,
                 groups: assignedGroups,
                 history: history,
                 extraSources: backupSources
@@ -122,6 +141,7 @@ public enum BackupService {
         let doc = BackupDocument(
             exportedUtc: DateFormatting.iso8601String(from: Date()),
             groups: groupNames,
+            groupDetails: groupDetails,
             items: backupItems
         )
 
@@ -147,6 +167,32 @@ public enum BackupService {
         var updatedExisting = 0
         var importedGroups = 0
 
+        if let groupDetails = doc.groupDetails, !groupDetails.isEmpty {
+            let sortedDetails = groupDetails.sorted { ($0.sortOrder ?? 0) < ($1.sortOrder ?? 0) }
+            var orderedGroupIds: [Int64] = []
+            for gd in sortedDetails {
+                let trimmed = gd.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let gid: Int64
+                if let existingId = existingGroups[trimmed.lowercased()] {
+                    gid = existingId
+                } else {
+                    let created = try repo.createGroup(name: trimmed)
+                    gid = created.id
+                    existingGroups[created.name.lowercased()] = gid
+                    importedGroups += 1
+                }
+                if let hex = gd.colorHex?.trimmingCharacters(in: .whitespacesAndNewlines), !hex.isEmpty {
+                    try repo.setGroupColor(id: gid, colorHex: hex)
+                }
+                try repo.setGroupExcludeFromTotal(id: gid, excludeFromTotal: gd.excludeFromTotal ?? false)
+                orderedGroupIds.append(gid)
+            }
+            if !orderedGroupIds.isEmpty {
+                try repo.saveGroupsOrder(orderedGroupIds)
+            }
+        }
+
         for name in doc.groups {
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, existingGroups[trimmed.lowercased()] == nil else { continue }
@@ -155,7 +201,16 @@ public enum BackupService {
             importedGroups += 1
         }
 
+        var importedItemOrder: [(itemId: Int64, sortOrder: Int, index: Int)] = []
+        var itemIndex = 0
+
         for bi in doc.items {
+            guard !bi.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !bi.shopId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !bi.externalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                continue
+            }
+
             let existing = try repo.getItemByExternalId(shopId: bi.shopId, externalId: bi.externalId)
             let itemId: Int64
             if let existing {
@@ -182,11 +237,15 @@ public enum BackupService {
                     isFavorite: bi.isFavorite,
                     targetPriceCents: bi.targetPriceCents,
                     priority: bi.priority ?? 0,
-                    notes: bi.notes
+                    notes: bi.notes,
+                    sortOrder: bi.sortOrder ?? 0
                 )
                 itemId = try repo.insertItem(item)
                 importedItems += 1
             }
+
+            importedItemOrder.append((itemId: itemId, sortOrder: bi.sortOrder ?? 0, index: itemIndex))
+            itemIndex += 1
 
             for gName in bi.groups {
                 let trimmed = gName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -232,6 +291,13 @@ public enum BackupService {
                     )
                 }
             }
+        }
+
+        if importedItemOrder.contains(where: { $0.sortOrder != 0 }) {
+            let orderedIds = importedItemOrder
+                .sorted { $0.sortOrder != $1.sortOrder ? $0.sortOrder < $1.sortOrder : $0.index < $1.index }
+                .map(\.itemId)
+            try repo.saveItemsOrder(orderedIds)
         }
 
         return BackupImportResult(importedItems: importedItems, updatedExisting: updatedExisting, importedGroups: importedGroups)

@@ -14,6 +14,7 @@ public struct ViewLayoutPreferences: Codable, Equatable, Hashable, Sendable {
     public var showSidebarItemQuickActions: Bool
     public var showPriceGraph: Bool
     public var graphTheme: String
+    public var showStorePagePreview: Bool
 
     public init(
         showSidebarFilterBar: Bool = true,
@@ -28,7 +29,8 @@ public struct ViewLayoutPreferences: Codable, Equatable, Hashable, Sendable {
         showDailyHistoryLog: Bool = true,
         showSidebarItemQuickActions: Bool = true,
         showPriceGraph: Bool = true,
-        graphTheme: String = "System"
+        graphTheme: String = "System",
+        showStorePagePreview: Bool = true
     ) {
         self.showSidebarFilterBar = showSidebarFilterBar
         self.showSidebarPriorityBars = showSidebarPriorityBars
@@ -43,6 +45,7 @@ public struct ViewLayoutPreferences: Codable, Equatable, Hashable, Sendable {
         self.showSidebarItemQuickActions = showSidebarItemQuickActions
         self.showPriceGraph = showPriceGraph
         self.graphTheme = Self.normalizeGraphTheme(graphTheme)
+        self.showStorePagePreview = showStorePagePreview
     }
 
     enum CodingKeys: String, CodingKey {
@@ -59,6 +62,7 @@ public struct ViewLayoutPreferences: Codable, Equatable, Hashable, Sendable {
         case showSidebarItemQuickActions = "ShowSidebarItemQuickActions"
         case showPriceGraph = "ShowPriceGraph"
         case graphTheme = "GraphTheme"
+        case showStorePagePreview = "ShowStorePagePreview"
     }
 
     public init(from decoder: Decoder) throws {
@@ -76,6 +80,7 @@ public struct ViewLayoutPreferences: Codable, Equatable, Hashable, Sendable {
         self.showSidebarItemQuickActions = try c.decodeIfPresent(Bool.self, forKey: .showSidebarItemQuickActions) ?? true
         self.showPriceGraph = try c.decodeIfPresent(Bool.self, forKey: .showPriceGraph) ?? true
         self.graphTheme = Self.normalizeGraphTheme(try c.decodeIfPresent(String.self, forKey: .graphTheme))
+        self.showStorePagePreview = try c.decodeIfPresent(Bool.self, forKey: .showStorePagePreview) ?? true
     }
 
     public static func normalizeGraphTheme(_ raw: String?) -> String {
@@ -99,7 +104,8 @@ public struct ViewLayoutPreferences: Codable, Equatable, Hashable, Sendable {
         showDailyHistoryLog: false,
         showSidebarItemQuickActions: false,
         showPriceGraph: true,
-        graphTheme: "System"
+        graphTheme: "System",
+        showStorePagePreview: false
     )
 
     public static let standard = ViewLayoutPreferences(
@@ -115,7 +121,8 @@ public struct ViewLayoutPreferences: Codable, Equatable, Hashable, Sendable {
         showDailyHistoryLog: false,
         showSidebarItemQuickActions: false,
         showPriceGraph: true,
-        graphTheme: "System"
+        graphTheme: "System",
+        showStorePagePreview: true
     )
 
     public static let advanced = ViewLayoutPreferences()
@@ -141,11 +148,11 @@ public struct ViewLayoutPreferences: Codable, Equatable, Hashable, Sendable {
     public static func fromJSON(_ json: String?) -> ViewLayoutPreferences {
         guard let json, !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let data = json.data(using: .utf8) else {
-            return .advanced
+            return .standard
         }
         if let decoded = try? JSONDecoder().decode(ViewLayoutPreferences.self, from: data) {
             return decoded
         }
-        return .advanced
+        return .standard
     }
 }

@@ -11,12 +11,14 @@ private final class ItemDetailDraftState: ObservableObject {
 
 public struct ItemDetailView: View {
     @ObservedObject var viewModel: DashboardViewModel
+    let isMenuBarPopover: Bool
     @Environment(\.accentPalette) private var accent
 
     @StateObject private var drafts = ItemDetailDraftState()
 
-    public init(viewModel: DashboardViewModel) {
+    public init(viewModel: DashboardViewModel, isMenuBarPopover: Bool = false) {
         self.viewModel = viewModel
+        self.isMenuBarPopover = isMenuBarPopover
     }
 
     public var body: some View {
@@ -46,6 +48,15 @@ public struct ItemDetailView: View {
 
                         if viewModel.viewLayout.showItemNotes {
                             notesCard(item)
+                        }
+
+                        if viewModel.viewLayout.showStorePagePreview {
+                            StorePagePreviewSectionView(
+                                viewModel: viewModel,
+                                item: item,
+                                controller: viewModel.storePreviewController,
+                                isMenuBarPopover: isMenuBarPopover
+                            )
                         }
                     }
                     .padding(16)
@@ -769,5 +780,276 @@ public struct ItemDetailView: View {
                 )
         }
         .glassCard(cornerRadius: 13, padding: 12)
+    }
+}
+
+// MARK: - Live Store Page Preview Section (v0.9.1)
+
+private final class StorePreviewResizeState: ObservableObject {
+    @Published var isHoveringGrip: Bool = false
+    @Published var isDraggingGrip: Bool = false
+    @Published var liveHeight: CGFloat? = nil
+    var startHeight: CGFloat = 420
+    var startWindowFrame: NSRect? = nil
+    var pushedResizeCursor: Bool = false
+}
+
+private struct StorePagePreviewSectionView: View {
+    @ObservedObject var viewModel: DashboardViewModel
+    let item: TrackedItem
+    @ObservedObject var controller: StorePagePreviewController
+    let isMenuBarPopover: Bool
+
+    @StateObject private var resizeState = StorePreviewResizeState()
+    @Environment(\.accentPalette) private var accent
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var displayedHeight: CGFloat {
+        resizeState.liveHeight ?? CGFloat(viewModel.settings.storePagePreviewHeight)
+    }
+
+    private var maxAllowedPreviewHeight: CGFloat {
+        let screenHeight = (viewModel.resolveMainWindow()?.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
+        return min(1100, max(420, (screenHeight - 160).rounded()))
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            // Collapsible Pill-Bar Header
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.toggleStorePagePreviewExpanded(isMenuBarPopover: isMenuBarPopover)
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "globe")
+                            .scaledFont(size: 12, weight: .semibold)
+                            .foregroundStyle(accent.primary)
+
+                        Text("Store Page Preview")
+                            .scaledFont(size: 12.5, weight: .semibold)
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1)
+
+                        Text(item.shopId)
+                            .scaledFont(size: 10.5, weight: .medium)
+                            .foregroundStyle(Color.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)).allowsHitTesting(false))
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        Image(systemName: viewModel.settings.storePagePreviewExpanded ? "chevron.down" : "chevron.right")
+                            .scaledFont(size: 10, weight: .bold)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(viewModel.settings.storePagePreviewExpanded ? "Collapse store page preview" : "Expand live store page preview")
+
+                if viewModel.settings.storePagePreviewExpanded {
+                    Button {
+                        viewModel.reloadStorePagePreview(isMenuBarPopover: isMenuBarPopover)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(AppleGlassButtonStyle())
+                    .help("Reload store page")
+                }
+
+                Button {
+                    viewModel.openStorePagePreviewFullscreen(isMenuBarPopover: isMenuBarPopover)
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                }
+                .buttonStyle(AppleGlassButtonStyle())
+                .help("Open fullscreen preview")
+
+                Button {
+                    viewModel.toggleStorePreviewSettings(anchoredTop: false)
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(
+                    AppleGlassButtonStyle(
+                        isActive: viewModel.isStorePreviewSettingsOpen && !viewModel.storePreviewSettingsAnchoredTop
+                    )
+                )
+                .help("Store page preview settings")
+
+                Button {
+                    viewModel.openInBrowser(item.url)
+                } label: {
+                    Image(systemName: "arrow.up.right.square")
+                }
+                .buttonStyle(AppleGlassButtonStyle())
+                .help("Open store page in default browser")
+            }
+            .glassCard(cornerRadius: 12, padding: 10)
+
+            if viewModel.settings.storePagePreviewExpanded {
+                VStack(spacing: 0) {
+                    resizeGrip
+
+                    GeometryReader { geo in
+                        let targetWidth: CGFloat = {
+                            if let ratio = viewModel.storePagePreviewAspectRatioValue {
+                                return min(geo.size.width, max(280, (displayedHeight * ratio).rounded()))
+                            }
+                            return geo.size.width
+                        }()
+
+                        ZStack {
+                            StorePreviewHostView(
+                                slot: StorePreviewSlot(isMenuBarPopover: isMenuBarPopover, isFullscreen: false),
+                                controller: controller
+                            )
+                            .frame(width: targetWidth, height: displayedHeight)
+                            .background(colorScheme == .dark ? Color.black.opacity(0.28) : Color.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                                    .allowsHitTesting(false)
+                            )
+
+                            if controller.isLoading || !controller.statusText.isEmpty {
+                                HStack(spacing: 8) {
+                                    if controller.isLoading {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .scaleEffect(0.78)
+                                    }
+                                    if !controller.statusText.isEmpty {
+                                        Text(controller.statusText)
+                                            .scaledFont(size: 11.5, weight: .medium)
+                                            .foregroundStyle(Color.primary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .glassPopover(cornerRadius: 10)
+                                .allowsHitTesting(false)
+                            }
+                        }
+                        .frame(width: targetWidth, height: displayedHeight)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    }
+                    .frame(height: displayedHeight)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 6)
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.68))
+                        .allowsHitTesting(false)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(LiquidGlass.adaptiveBorder(for: colorScheme), lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                )
+            }
+        }
+        .onAppear {
+            viewModel.syncStorePagePreview(isMenuBarPopoverOverride: isMenuBarPopover)
+        }
+        .onDisappear {
+            if resizeState.pushedResizeCursor {
+                NSCursor.pop()
+                resizeState.pushedResizeCursor = false
+            }
+        }
+    }
+
+    private var resizeGrip: some View {
+        let isActive = resizeState.isHoveringGrip || resizeState.isDraggingGrip
+        return ZStack {
+            Capsule()
+                .fill(isActive ? accent.primary.opacity(0.85) : Color.primary.opacity(0.20))
+                .frame(width: isActive ? 54 : 44, height: 3.5)
+
+            if resizeState.isDraggingGrip {
+                Text("\(Int(displayedHeight.rounded())) pt")
+                    .scaledFont(size: 9.5, weight: .semibold, design: .monospaced)
+                    .foregroundStyle(accent.primary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(accent.soft).allowsHitTesting(false))
+                    .offset(x: 62)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 14)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            resizeState.isHoveringGrip = hovering
+            if hovering {
+                if !resizeState.pushedResizeCursor {
+                    NSCursor.resizeUpDown.push()
+                    resizeState.pushedResizeCursor = true
+                }
+            } else if !resizeState.isDraggingGrip {
+                if resizeState.pushedResizeCursor {
+                    NSCursor.pop()
+                    resizeState.pushedResizeCursor = false
+                }
+            }
+        }
+        .onTapGesture(count: 2) {
+            viewModel.resetStorePagePreviewHeight()
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if !resizeState.isDraggingGrip {
+                        resizeState.isDraggingGrip = true
+                        resizeState.startHeight = CGFloat(viewModel.settings.storePagePreviewHeight)
+                        resizeState.startWindowFrame = viewModel.resolveMainWindow()?.frame
+                    }
+                    // Dragging upward (negative y translation) grows the preview height
+                    let delta = -value.translation.height
+                    let proposed = min(maxAllowedPreviewHeight, max(220, resizeState.startHeight + delta))
+                    resizeState.liveHeight = proposed
+                    viewModel.setStorePagePreviewHeight(Int(proposed.rounded()), persist: false)
+                    if !isMenuBarPopover, let startFrame = resizeState.startWindowFrame {
+                        let growth = proposed - resizeState.startHeight
+                        if growth > 0 {
+                            _ = viewModel.growMainWindowForPreviewResize(
+                                startWindowFrame: startFrame,
+                                previewGrowth: growth,
+                                newPreviewHeight: proposed,
+                                persistWindowSize: false
+                            )
+                        }
+                    }
+                }
+                .onEnded { _ in
+                    let finalHeight = displayedHeight
+                    let startHeight = resizeState.startHeight
+                    let startFrame = resizeState.startWindowFrame
+                    resizeState.isDraggingGrip = false
+                    resizeState.liveHeight = nil
+                    resizeState.startWindowFrame = nil
+                    viewModel.setStorePagePreviewHeight(Int(finalHeight.rounded()), persist: true)
+                    if !isMenuBarPopover, let startFrame {
+                        _ = viewModel.growMainWindowForPreviewResize(
+                            startWindowFrame: startFrame,
+                            previewGrowth: max(0, finalHeight - startHeight),
+                            newPreviewHeight: finalHeight,
+                            persistWindowSize: true
+                        )
+                    }
+                    if !resizeState.isHoveringGrip && resizeState.pushedResizeCursor {
+                        NSCursor.pop()
+                        resizeState.pushedResizeCursor = false
+                    }
+                }
+        )
+        .help("Drag up or down to resize preview height (double-click to reset to 420 pt)")
     }
 }

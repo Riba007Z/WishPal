@@ -1,11 +1,11 @@
 # WishPal Privacy Policy
 
-*Last updated: December 21, 2026*
+*Last updated: December 27, 2026*
 
 WishPal is built to respect your privacy. There are no accounts, no cloud sync servers, and no usage telemetry.
 
 ## What WishPal Stores
-- All tracked products, price history, groups, notes, and settings are stored **locally on your Mac** in `~/Library/Application Support/DiscountReminder/prices.db` (plus temporary logs in `~/Library/Application Support/DiscountReminder/logs/`).
+- All tracked products, price history, groups, notes, and settings are stored **locally on your Mac** in `~/Library/Application Support/WishPal/prices.db` (plus temporary logs in `~/Library/Application Support/WishPal/logs/`).
 - You can export or delete your data at any time from Settings.
 
 ## Network Requests

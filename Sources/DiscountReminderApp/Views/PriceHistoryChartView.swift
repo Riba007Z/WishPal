@@ -22,6 +22,8 @@ private final class ChartInteractionState: ObservableObject {
 
     // Draggable target line state
     @Published var isHoveringTargetLine: Bool = false
+    @Published var isHoveringTargetClearButton: Bool = false
+    @Published var targetLineCanvasY: CGFloat? = nil
     @Published var draggingTargetPriceCents: Int?
 
     // Gesture bookkeeping
@@ -49,6 +51,8 @@ private final class ChartInteractionState: ObservableObject {
         isPlacingAlert = false
         hoverPriceCents = nil
         isHoveringTargetLine = false
+        isHoveringTargetClearButton = false
+        targetLineCanvasY = nil
         draggingTargetPriceCents = nil
         dragMode = .none
         frozenDragYDomain = nil
@@ -468,9 +472,17 @@ public struct PriceHistoryChartView: View {
         return low...max(low + 1.0, high)
     }
 
+    private static let scrubDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "MMM d, yyyy"
+        return df
+    }()
+
     private var hoveredPoint: ChartSeriesPoint? {
         guard !interaction.isPlacingAlert,
               interaction.draggingTargetPriceCents == nil,
+              interaction.dragMode != .panning,
               let selectedDate = interaction.selectedDate else {
             return nil
         }
@@ -480,6 +492,39 @@ public struct PriceHistoryChartView: View {
         return pool.min(by: {
             abs($0.date.timeIntervalSince(selectedDate)) < abs($1.date.timeIntervalSince(selectedDate))
         })
+    }
+
+    private var periodDelta: (text: String, color: Color)? {
+        guard primaryPoints.count >= 2,
+              let first = primaryPoints.first,
+              let end = hoveredPoint ?? primaryPoints.last,
+              first.price > 0 else {
+            return nil
+        }
+        let firstCents = Int((first.price * 100.0).rounded())
+        let endCents = Int((end.price * 100.0).rounded())
+        let diffCents = endCents - firstCents
+        let pct = (Double(diffCents) / Double(max(1, firstCents))) * 100.0
+        let rangeLabel = viewModel.chartRange.rawValue
+
+        if diffCents < 0 {
+            let formatted = CurrencyFormatter.formatCents(abs(diffCents), currency: item.currency)
+            let pctText = String(format: "%.1f%%", pct)
+            return ("▼ -\(formatted) (\(pctText)) · \(rangeLabel)", Color(hex: "#10B981"))
+        } else if diffCents > 0 {
+            let formatted = CurrencyFormatter.formatCents(diffCents, currency: item.currency)
+            let pctText = String(format: "+%.1f%%", pct)
+            return ("▲ +\(formatted) (\(pctText)) · \(rangeLabel)", Color(hex: "#F87171"))
+        } else {
+            return ("• 0% · \(rangeLabel)", Color(hex: "#9CA3AF"))
+        }
+    }
+
+    private var scrubReadoutText: String? {
+        guard let hovered = hoveredPoint else { return nil }
+        let dateStr = Self.scrubDateFormatter.string(from: hovered.date)
+        let priceStr = CurrencyFormatter.formatCents(Int((hovered.price * 100.0).rounded()), currency: item.currency)
+        return "\(dateStr) · \(priceStr)"
     }
 
     private var hoveredExtraValues: [(id: Int64, name: String, colorHex: String, formatted: String)] {
@@ -606,13 +651,32 @@ public struct PriceHistoryChartView: View {
                 .lineLimit(1)
                 .fixedSize()
 
+            if let delta = periodDelta {
+                Text(delta.text)
+                    .scaledFont(size: 10.5, weight: .semibold, design: .rounded)
+                    .foregroundStyle(delta.color)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(delta.color.opacity(0.14)).allowsHitTesting(false))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
+            if let scrub = scrubReadoutText {
+                Text(scrub)
+                    .scaledFont(size: 10.5, weight: .medium, design: .rounded)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
             if isZoomedOrPanned {
                 Text(String(format: "%.1f×", interaction.zoomFactor))
                     .scaledFont(size: 10, weight: .semibold, design: .monospaced)
                     .foregroundStyle(accent.primary)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
-                    .background(Capsule().fill(accent.soft))
+                    .background(Capsule().fill(accent.soft).allowsHitTesting(false))
                     .fixedSize()
             }
         }
@@ -727,6 +791,19 @@ public struct PriceHistoryChartView: View {
             .padding(.vertical, 4)
             .background(Capsule().fill(Color.primary.opacity(0.08)).allowsHitTesting(false))
             .fixedSize()
+
+            // Compact Help Badge
+            Text("?")
+                .scaledFont(size: 10, weight: .bold, design: .rounded)
+                .foregroundStyle(Color.secondary)
+                .frame(width: 18, height: 18)
+                .background(Circle().fill(Color.primary.opacity(0.08)).allowsHitTesting(false))
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+                .help("Hover to scrub prices · Scroll to zoom · Drag when zoomed to pan · Click Set Alert or drag the green target line · Hover target line and click × to clear")
         }
     }
 
@@ -735,10 +812,11 @@ public struct PriceHistoryChartView: View {
     private var chartArea: some View {
         let activeYDomain = yDomain
         let activeXDomain = xDomain
+        let areaTopOpacity: Double = visibleExtraSources.isEmpty ? 0.38 : 0.16
 
         return ZStack(alignment: .topLeading) {
             Chart {
-                // Primary Area + Line
+                // Primary Area + Line (Apple Stocks styling)
                 ForEach(primaryPoints) { pt in
                     AreaMark(
                         x: .value("Date", pt.date),
@@ -748,7 +826,7 @@ public struct PriceHistoryChartView: View {
                     .interpolationMethod(.catmullRom)
                     .foregroundStyle(
                         LinearGradient(
-                            colors: [accent.primary.opacity(0.28), accent.primary.opacity(0.01)],
+                            colors: [accent.primary.opacity(areaTopOpacity), accent.primary.opacity(0.0)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -763,17 +841,17 @@ public struct PriceHistoryChartView: View {
                     .lineStyle(StrokeStyle(lineWidth: 2.5))
                     .foregroundStyle(accent.primary)
 
-                    if primaryPoints.count <= 24 {
+                    if primaryPoints.count <= 12 {
                         PointMark(
                             x: .value("Date", pt.date),
                             y: .value("Price", pt.price)
                         )
                         .foregroundStyle(accent.primary)
-                        .symbolSize(26)
+                        .symbolSize(primaryPoints.count == 1 ? 42 : 24)
                     }
                 }
 
-                // Visible extra comparison sources (draw both LineMark and PointMark so single-point stores are visible)
+                // Visible extra comparison sources (diamond markers remain visible even for single-point stores)
                 ForEach(extraSourceSeries) { series in
                     ForEach(series.points) { pt in
                         LineMark(
@@ -785,13 +863,13 @@ public struct PriceHistoryChartView: View {
                         .lineStyle(StrokeStyle(lineWidth: 1.8, dash: [4, 3]))
                         .foregroundStyle(Color(hex: series.colorHex))
 
-                        if series.points.count <= 24 {
+                        if series.points.count <= 12 {
                             PointMark(
                                 x: .value("Date", pt.date),
                                 y: .value("Price", pt.price)
                             )
                             .symbol(.diamond)
-                            .symbolSize(46)
+                            .symbolSize(series.points.count == 1 ? 52 : 36)
                             .foregroundStyle(Color(hex: series.colorHex))
                         }
                     }
@@ -800,7 +878,7 @@ public struct PriceHistoryChartView: View {
                 // Existing / Dragging Target Price RuleMark
                 if let targetCents = displayedTargetPriceCents, targetCents > 0 {
                     let isDragging = interaction.draggingTargetPriceCents != nil
-                    let isHighlighted = isDragging || interaction.isHoveringTargetLine
+                    let isHighlighted = isDragging || interaction.isHoveringTargetLine || interaction.isHoveringTargetClearButton
                     let targetFormatted = CurrencyFormatter.formatCents(targetCents, currency: item.currency)
 
                     RuleMark(y: .value("Target", Double(targetCents) / 100.0))
@@ -877,7 +955,8 @@ public struct PriceHistoryChartView: View {
             }
             .chartYAxis {
                 AxisMarks(position: .leading) { value in
-                    AxisGridLine().foregroundStyle(graphGridColor)
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.75, dash: [4, 4]))
+                        .foregroundStyle(graphGridColor)
                     AxisValueLabel {
                         if let doubleVal = value.as(Double.self) {
                             Text(CurrencyFormatter.formatCents(Int((doubleVal * 100).rounded()), currency: item.currency))
@@ -889,7 +968,8 @@ public struct PriceHistoryChartView: View {
             }
             .chartXAxis {
                 AxisMarks(values: xAxisTickDates(for: activeXDomain)) { value in
-                    AxisGridLine().foregroundStyle(graphGridColor.opacity(0.75))
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.75, dash: [4, 4]))
+                        .foregroundStyle(graphGridColor.opacity(0.75))
                     AxisValueLabel {
                         if let d = value.as(Date.self) {
                             Text(d, format: .dateTime.month(.abbreviated).day())
@@ -933,9 +1013,16 @@ public struct PriceHistoryChartView: View {
                                     if let target = item.targetPriceCents,
                                        target > 0,
                                        let targetY = proxy.position(forY: Double(target) / 100.0) {
-                                        hoveringTarget = abs(localY - targetY) <= 12
+                                        hoveringTarget = abs(localY - targetY) <= 14
+                                        let canvasY = frame.origin.y + targetY + 6
+                                        if interaction.targetLineCanvasY != canvasY {
+                                            interaction.targetLineCanvasY = canvasY
+                                        }
                                     } else {
                                         hoveringTarget = false
+                                        if interaction.targetLineCanvasY != nil {
+                                            interaction.targetLineCanvasY = nil
+                                        }
                                     }
                                     if interaction.isHoveringTargetLine != hoveringTarget {
                                         interaction.isHoveringTargetLine = hoveringTarget
@@ -984,6 +1071,7 @@ public struct PriceHistoryChartView: View {
                                             interaction.dragMode = .panning
                                             interaction.panStartOffsetX = interaction.panOffsetX
                                             interaction.panStartXSpan = activeXDomain.upperBound.timeIntervalSince(activeXDomain.lowerBound)
+                                            interaction.selectedDate = nil
                                         } else {
                                             return
                                         }
@@ -1090,9 +1178,41 @@ public struct PriceHistoryChartView: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
+            // Hover-to-delete × button on target price alert line (placed outside Chart DragGesture)
+            if let targetCents = item.targetPriceCents,
+               targetCents > 0,
+               interaction.dragMode == .none,
+               !interaction.isPlacingAlert,
+               (interaction.isHoveringTargetLine || interaction.isHoveringTargetClearButton),
+               let lineY = interaction.targetLineCanvasY {
+                let clampedY = min(max(14, lineY), currentChartHeight - 10)
+                Button {
+                    interaction.isHoveringTargetLine = false
+                    interaction.isHoveringTargetClearButton = false
+                    interaction.targetLineCanvasY = nil
+                    viewModel.updateTargetPriceCents(item, cents: nil)
+                } label: {
+                    Image(systemName: "xmark")
+                        .scaledFont(size: 8.5, weight: .bold)
+                        .foregroundStyle(Color.white)
+                        .frame(width: 18, height: 18)
+                        .background(Circle().fill(Color(hex: "#F59E0B")).allowsHitTesting(false))
+                        .shadow(color: Color.black.opacity(0.28), radius: 3, x: 0, y: 1)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Clear target price alert")
+                .onHover { hovering in
+                    interaction.isHoveringTargetClearButton = hovering
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.trailing, 14)
+                .offset(y: clampedY - 9)
+            }
+
             if let hovered = hoveredPoint {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(hovered.dateLabel)
+                    Text(Self.scrubDateFormatter.string(from: hovered.date))
                         .scaledFont(size: 10, design: .monospaced)
                         .foregroundStyle(Color.secondary)
                     Text(CurrencyFormatter.formatCents(Int((hovered.price * 100).rounded()), currency: item.currency))

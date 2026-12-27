@@ -144,20 +144,35 @@ public struct MainDashboardView: View {
                             maxWidth: min(400, 340 * uiScale)
                         )
 
-                    ItemDetailView(viewModel: viewModel)
+                    ItemDetailView(viewModel: viewModel, isMenuBarPopover: isMenuBarPopover)
                         .frame(minWidth: min(520, 460 * uiScale), maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
+            // Fullscreen Live Store Page Preview overlay (below floating popovers so menus remain accessible)
+            if viewModel.isStorePagePreviewFullscreen,
+               viewModel.viewLayout.showStorePagePreview,
+               let item = viewModel.selectedItem {
+                FullscreenStorePreviewOverlay(
+                    viewModel: viewModel,
+                    item: item,
+                    controller: viewModel.storePreviewController,
+                    isMenuBarPopover: isMenuBarPopover
+                )
+                .zIndex(10)
+                .transition(.opacity)
+            }
+
             // Floating Liquid Glass Popovers
-            if viewModel.isNotificationsOpen || viewModel.isCustomizeViewOpen || viewModel.isSettingsOpen {
+            if viewModel.isNotificationsOpen || viewModel.isCustomizeViewOpen || viewModel.isSettingsOpen || viewModel.isStorePreviewSettingsOpen {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
                     .ignoresSafeArea()
                     .onTapGesture {
                         viewModel.closeAllPopovers()
                     }
+                    .zIndex(20)
             }
 
             if viewModel.isNotificationsOpen {
@@ -167,6 +182,7 @@ public struct MainDashboardView: View {
                     .padding(.top, 52 * uiScale)
                     .padding(.trailing, 54)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .zIndex(30)
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
             }
 
@@ -177,6 +193,7 @@ public struct MainDashboardView: View {
                     .padding(.top, 52 * uiScale)
                     .padding(.trailing, 32)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .zIndex(30)
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
             }
 
@@ -187,7 +204,23 @@ public struct MainDashboardView: View {
                     .padding(.top, 52 * uiScale)
                     .padding(.trailing, 12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .zIndex(30)
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
+            }
+
+            if viewModel.isStorePreviewSettingsOpen {
+                StorePreviewSettingsPopover(viewModel: viewModel)
+                    .frame(width: min(340, 295 * uiScale))
+                    .padding(.trailing, 18)
+                    .padding(.top, viewModel.storePreviewSettingsAnchoredTop ? 46 * uiScale : 0)
+                    .padding(.bottom, viewModel.storePreviewSettingsAnchoredTop ? 0 : 48)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: viewModel.storePreviewSettingsAnchoredTop ? .topTrailing : .bottomTrailing
+                    )
+                    .zIndex(30)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: viewModel.storePreviewSettingsAnchoredTop ? .topTrailing : .bottomTrailing)))
             }
 
             // Undo Delete Banner
@@ -208,12 +241,15 @@ public struct MainDashboardView: View {
                 .glassPopover(cornerRadius: 20)
                 .padding(.bottom, 16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .zIndex(40)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.isNotificationsOpen)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.isCustomizeViewOpen)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.isSettingsOpen)
+        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.isStorePreviewSettingsOpen)
+        .animation(.easeInOut(duration: 0.16), value: viewModel.isStorePagePreviewFullscreen)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.isUndoBannerVisible)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.shouldShowSearchResultsPanel)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: viewModel.duplicateMatchItem?.id)
@@ -221,8 +257,12 @@ public struct MainDashboardView: View {
             if isAnySheetOpen {
                 return .ignored
             }
-            if viewModel.isNotificationsOpen || viewModel.isCustomizeViewOpen || viewModel.isSettingsOpen {
+            if viewModel.isNotificationsOpen || viewModel.isCustomizeViewOpen || viewModel.isSettingsOpen || viewModel.isStorePreviewSettingsOpen {
                 viewModel.closeAllPopovers()
+                return .handled
+            }
+            if viewModel.isStorePagePreviewFullscreen {
+                viewModel.exitStorePagePreviewFullscreen()
                 return .handled
             }
             if viewModel.duplicateMatchItem != nil {
@@ -536,7 +576,7 @@ public struct MainDashboardView: View {
     private func updateBanner(_ info: UpdateCheckResult) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.down.circle.fill")
-                .foregroundStyle(accent.primary)
+                .foregroundStyle(info.isPrereleaseOrDraft ? LiquidGlass.appleAmber : accent.primary)
 
             if viewModel.isDownloadingUpdate {
                 ProgressView(value: viewModel.updateDownloadProgress, total: 1.0)
@@ -545,14 +585,18 @@ public struct MainDashboardView: View {
                 Text("Downloading \(info.displayLabel)… \(Int((viewModel.updateDownloadProgress * 100).rounded()))%")
                     .scaledFont(size: 12, weight: .semibold)
             } else {
-                Text("WishPal \(info.displayLabel) is available")
-                    .scaledFont(size: 12, weight: .semibold)
+                Text(
+                    info.isPrereleaseOrDraft
+                        ? "Preview \(info.displayLabel) is available"
+                        : "WishPal \(info.displayLabel) is available"
+                )
+                .scaledFont(size: 12, weight: .semibold)
             }
 
             Spacer()
 
             if !viewModel.isDownloadingUpdate {
-                if info.downloadURL != nil && MacAutoUpdater.isRunningFromAppBundle {
+                if (info.downloadURL != nil || info.apiAssetURL != nil) && MacAutoUpdater.isRunningFromAppBundle {
                     Button("Update & Relaunch") {
                         viewModel.installAvailableUpdate(info)
                     }
@@ -578,6 +622,146 @@ public struct MainDashboardView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
-        .background(accent.soft)
+        .background(info.isPrereleaseOrDraft ? LiquidGlass.appleAmber.opacity(0.16) : accent.soft)
+    }
+}
+
+// MARK: - Fullscreen Live Store Page Preview Overlay (v0.9.1)
+
+private struct FullscreenStorePreviewOverlay: View {
+    @ObservedObject var viewModel: DashboardViewModel
+    let item: TrackedItem
+    @ObservedObject var controller: StorePagePreviewController
+    let isMenuBarPopover: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accentPalette) private var accent
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if !isMenuBarPopover {
+                    Spacer().frame(width: 64)
+                }
+
+                Button {
+                    controller.goBack()
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .buttonStyle(AppleGlassButtonStyle())
+                .disabled(!controller.canGoBack)
+                .help("Back")
+
+                Button {
+                    controller.goForward()
+                } label: {
+                    Image(systemName: "chevron.right")
+                }
+                .buttonStyle(AppleGlassButtonStyle())
+                .disabled(!controller.canGoForward)
+                .help("Forward")
+
+                Button {
+                    viewModel.reloadStorePagePreview(isMenuBarPopover: isMenuBarPopover)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(AppleGlassButtonStyle())
+                .help("Reload store page")
+
+                HStack(spacing: 6) {
+                    Image(systemName: "globe")
+                        .scaledFont(size: 12, weight: .semibold)
+                        .foregroundStyle(accent.primary)
+
+                    Text(item.title)
+                        .scaledFont(size: 12.5, weight: .semibold)
+                        .lineLimit(1)
+
+                    Text(item.shopId)
+                        .scaledFont(size: 10.5, weight: .medium)
+                        .foregroundStyle(Color.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.primary.opacity(0.08)).allowsHitTesting(false))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                .padding(.leading, 4)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    viewModel.toggleStorePreviewSettings(anchoredTop: true)
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(
+                    AppleGlassButtonStyle(
+                        isActive: viewModel.isStorePreviewSettingsOpen && viewModel.storePreviewSettingsAnchoredTop
+                    )
+                )
+                .help("Store page preview settings")
+
+                Button {
+                    viewModel.openInBrowser(item.url)
+                } label: {
+                    Label("Open in Browser", systemImage: "arrow.up.right.square")
+                }
+                .buttonStyle(AppleGlassButtonStyle())
+                .help("Open in default browser")
+
+                Button {
+                    viewModel.exitStorePagePreviewFullscreen()
+                } label: {
+                    Label("Exit", systemImage: "arrow.down.right.and.arrow.up.left")
+                }
+                .buttonStyle(ApplePrimaryPillButtonStyle())
+                .help("Exit fullscreen preview (Esc)")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(viewModel.activeAccent.headerGlow)
+
+            Divider()
+                .overlay(LiquidGlass.adaptiveDivider(for: colorScheme))
+
+            ZStack {
+                StorePreviewHostView(
+                    slot: StorePreviewSlot(isMenuBarPopover: isMenuBarPopover, isFullscreen: true),
+                    controller: controller
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if controller.isLoading || !controller.statusText.isEmpty {
+                    HStack(spacing: 8) {
+                        if controller.isLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.8)
+                        }
+                        if !controller.statusText.isEmpty {
+                            Text(controller.statusText)
+                                .scaledFont(size: 12, weight: .medium)
+                                .foregroundStyle(Color.primary)
+                                .lineLimit(2)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .glassPopover(cornerRadius: 12)
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(
+            (colorScheme == .dark ? Color(hex: "#0F1218") : Color(hex: "#F5F7FA"))
+                .ignoresSafeArea()
+        )
+        .onAppear {
+            viewModel.syncStorePagePreview(isMenuBarPopoverOverride: isMenuBarPopover)
+        }
     }
 }

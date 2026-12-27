@@ -235,4 +235,52 @@ final class DiscountRepositoryTests: XCTestCase {
         )
         XCTAssertNotEqual(primaryCollision.displayColorHex(primaryHex: "#BF5AF2").uppercased(), "#BF5AF2")
     }
+
+    func testSaveOrderPersistsCustomItemAndGroupOrdering() throws {
+        let repo = try DiscountRepository(databasePath: ":memory:")
+        let idA = try repo.insertItem(TrackedItem(
+            shopId: "amazon.de",
+            externalId: "ORD1",
+            url: "https://www.amazon.de/dp/ORD1",
+            title: "Item A",
+            currentPriceCents: 10000
+        ))
+        let idB = try repo.insertItem(TrackedItem(
+            shopId: "amazon.de",
+            externalId: "ORD2",
+            url: "https://www.amazon.de/dp/ORD2",
+            title: "Item B",
+            currentPriceCents: 20000
+        ))
+        let idC = try repo.insertItem(TrackedItem(
+            shopId: "amazon.de",
+            externalId: "ORD3",
+            url: "https://www.amazon.de/dp/ORD3",
+            title: "Item C",
+            currentPriceCents: 30000
+        ))
+
+        try repo.saveItemsOrder([idC, idA, idB])
+        let itemsById = Dictionary(uniqueKeysWithValues: try repo.getAllItems().map { ($0.id, $0) })
+        XCTAssertEqual(itemsById[idC]?.sortOrder, 0)
+        XCTAssertEqual(itemsById[idA]?.sortOrder, 1)
+        XCTAssertEqual(itemsById[idB]?.sortOrder, 2)
+
+        let g1 = try repo.createGroup(name: "Alpha", colorHex: "#30D158", excludeFromTotal: false)
+        let g2 = try repo.createGroup(name: "Beta", colorHex: "#0A84FF", excludeFromTotal: false)
+        let g3 = try repo.createGroup(name: "Gamma", colorHex: "#FF9F0A", excludeFromTotal: false)
+        XCTAssertEqual(try repo.getAllGroups().map(\.name), ["Alpha", "Beta", "Gamma"])
+
+        try repo.saveGroupsOrder([g3.id, g1.id, g2.id])
+        XCTAssertEqual(try repo.getAllGroups().map(\.name), ["Gamma", "Alpha", "Beta"])
+
+        try repo.setGroupColor(id: g1.id, colorHex: "#BF5AF2")
+        try repo.setGroupExcludeFromTotal(id: g1.id, excludeFromTotal: true)
+        let updatedG1 = try repo.getAllGroups().first(where: { $0.id == g1.id })
+        XCTAssertEqual(updatedG1?.colorHex, "#BF5AF2")
+        XCTAssertEqual(updatedG1?.excludeFromTotal, true)
+
+        XCTAssertEqual(WishlistSortOption.parse("Custom"), .custom)
+        XCTAssertEqual(WishlistSortOption.custom.displayName, "Custom Order")
+    }
 }

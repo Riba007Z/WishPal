@@ -4,15 +4,11 @@ public final class DiscountRepository: @unchecked Sendable {
     public let db: SQLiteDatabase
 
     public static var defaultDatabaseURL: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        return appSupport
-            .appendingPathComponent("DiscountReminder", isDirectory: true)
-            .appendingPathComponent("prices.db")
+        AppDataPaths.databaseURL
     }
 
     public static var defaultDataDirectoryURL: URL {
-        defaultDatabaseURL.deletingLastPathComponent()
+        AppDataPaths.dataDirectoryURL
     }
 
     public init(databasePath: String? = nil) throws {
@@ -126,8 +122,10 @@ public final class DiscountRepository: @unchecked Sendable {
         try ensureColumnExists(table: "tracked_items", column: "ean", definition: "TEXT NULL")
         try ensureColumnExists(table: "tracked_items", column: "is_muted", definition: "INTEGER NOT NULL DEFAULT 0")
         try ensureColumnExists(table: "tracked_items", column: "is_in_stock", definition: "INTEGER NOT NULL DEFAULT 1")
+        try ensureColumnExists(table: "tracked_items", column: "sort_order", definition: "INTEGER NOT NULL DEFAULT 0")
         try ensureColumnExists(table: "item_groups", column: "exclude_from_total", definition: "INTEGER NOT NULL DEFAULT 0")
         try ensureColumnExists(table: "item_groups", column: "color_hex", definition: "TEXT NOT NULL DEFAULT '#60A5FA'")
+        try ensureColumnExists(table: "item_groups", column: "sort_order", definition: "INTEGER NOT NULL DEFAULT 0")
 
         try db.execute("""
             INSERT OR IGNORE INTO item_group_memberships (item_id, group_id)
@@ -151,7 +149,7 @@ public final class DiscountRepository: @unchecked Sendable {
         current_price_cents, original_price_cents, discount_percent,
         lowest_price_cents, last_notified_price_cents, last_checked_utc,
         last_error, created_utc, category, is_favorite, group_id,
-        target_price_cents, priority, notes, ean, is_muted, is_in_stock
+        target_price_cents, priority, notes, ean, is_muted, is_in_stock, sort_order
         """
 
     private func mapItem(_ row: SQLiteRow) -> TrackedItem {
@@ -179,7 +177,8 @@ public final class DiscountRepository: @unchecked Sendable {
             notes: row.optionalText(20),
             ean: row.optionalText(21),
             isMuted: row.bool(22),
-            isInStock: row.isNull(23) ? true : row.bool(23)
+            isInStock: row.isNull(23) ? true : row.bool(23),
+            sortOrder: row.isNull(24) ? 0 : row.int(24)
         )
     }
 
@@ -224,8 +223,8 @@ public final class DiscountRepository: @unchecked Sendable {
                 current_price_cents, original_price_cents, discount_percent,
                 lowest_price_cents, last_notified_price_cents, last_checked_utc,
                 last_error, created_utc, category, is_favorite, group_id,
-                target_price_cents, priority, notes, ean, is_muted, is_in_stock
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                target_price_cents, priority, notes, ean, is_muted, is_in_stock, sort_order
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """, [
             .text(item.shopId),
             .text(item.externalId),
@@ -249,8 +248,21 @@ public final class DiscountRepository: @unchecked Sendable {
             .optionalText(item.notes),
             .optionalText(item.ean),
             .bool(item.isMuted),
-            .bool(item.isInStock)
+            .bool(item.isInStock),
+            .int(item.sortOrder)
         ])
+    }
+
+    public func saveItemsOrder(_ orderedItemIds: [Int64]) throws {
+        guard !orderedItemIds.isEmpty else { return }
+        try db.withTransaction {
+            for (index, id) in orderedItemIds.enumerated() {
+                try db.run(
+                    "UPDATE tracked_items SET sort_order = ? WHERE id = ?;",
+                    [.int(index), .integer(id)]
+                )
+            }
+        }
     }
 
     public func updateItemAfterCheck(
@@ -476,14 +488,17 @@ public final class DiscountRepository: @unchecked Sendable {
 
     public func getAllGroups() throws -> [ItemGroup] {
         try db.query(
-            "SELECT id, name, created_utc, exclude_from_total, color_hex FROM item_groups ORDER BY lower(name) ASC;"
+            "SELECT id, name, created_utc, exclude_from_total, color_hex, sort_order FROM item_groups ORDER BY sort_order ASC, name COLLATE NOCASE ASC;"
         ) { row in
-            ItemGroup(
+            let rawHex = row.optionalText(4)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedHex = (rawHex?.isEmpty == false) ? rawHex! : "#0A84FF"
+            return ItemGroup(
                 id: row.int64(0),
                 name: row.text(1),
                 createdUtc: DateFormatting.date(fromISO8601: row.optionalText(2)) ?? Date(),
                 excludeFromTotal: row.bool(3),
-                colorHex: row.optionalText(4) ?? "#0A84FF"
+                colorHex: resolvedHex,
+                sortOrder: row.isNull(5) ? 0 : row.int(5)
             )
         }
     }
@@ -494,11 +509,12 @@ public final class DiscountRepository: @unchecked Sendable {
             return existing
         }
         let now = Date()
+        let nextSortOrder = try db.queryOne("SELECT COALESCE(MAX(sort_order) + 1, 0) FROM item_groups;") { $0.int(0) } ?? 0
         let id = try db.run(
-            "INSERT INTO item_groups (name, created_utc, exclude_from_total, color_hex) VALUES (?, ?, ?, ?);",
-            [.text(trimmed), .text(DateFormatting.iso8601String(from: now)), .bool(excludeFromTotal), .text(colorHex)]
+            "INSERT INTO item_groups (name, created_utc, exclude_from_total, color_hex, sort_order) VALUES (?, ?, ?, ?, ?);",
+            [.text(trimmed), .text(DateFormatting.iso8601String(from: now)), .bool(excludeFromTotal), .text(colorHex), .int(nextSortOrder)]
         )
-        return ItemGroup(id: id, name: trimmed, createdUtc: now, excludeFromTotal: excludeFromTotal, colorHex: colorHex)
+        return ItemGroup(id: id, name: trimmed, createdUtc: now, excludeFromTotal: excludeFromTotal, colorHex: colorHex, sortOrder: nextSortOrder)
     }
 
     public func updateGroup(id: Int64, name: String, colorHex: String, excludeFromTotal: Bool) throws {
@@ -506,6 +522,32 @@ public final class DiscountRepository: @unchecked Sendable {
             "UPDATE item_groups SET name = ?, color_hex = ?, exclude_from_total = ? WHERE id = ?;",
             [.text(name.trimmingCharacters(in: .whitespacesAndNewlines)), .text(colorHex), .bool(excludeFromTotal), .integer(id)]
         )
+    }
+
+    public func setGroupColor(id: Int64, colorHex: String) throws {
+        try db.run(
+            "UPDATE item_groups SET color_hex = ? WHERE id = ?;",
+            [.text(colorHex), .integer(id)]
+        )
+    }
+
+    public func setGroupExcludeFromTotal(id: Int64, excludeFromTotal: Bool) throws {
+        try db.run(
+            "UPDATE item_groups SET exclude_from_total = ? WHERE id = ?;",
+            [.bool(excludeFromTotal), .integer(id)]
+        )
+    }
+
+    public func saveGroupsOrder(_ orderedGroupIds: [Int64]) throws {
+        guard !orderedGroupIds.isEmpty else { return }
+        try db.withTransaction {
+            for (index, id) in orderedGroupIds.enumerated() {
+                try db.run(
+                    "UPDATE item_groups SET sort_order = ? WHERE id = ?;",
+                    [.int(index), .integer(id)]
+                )
+            }
+        }
     }
 
     public func deleteGroup(id: Int64) throws {
@@ -658,12 +700,33 @@ public final class DiscountRepository: @unchecked Sendable {
 
     // MARK: - Settings
 
+    private static let allowedPreviewAspectRatios: Set<String> = ["16:10", "16:9", "4:3", "Full"]
+
+    private static func normalizePreviewAspectRatio(_ raw: String?) -> String {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              allowedPreviewAspectRatios.contains(trimmed) else {
+            return "16:10"
+        }
+        return trimmed
+    }
+
     public func getSettings() throws -> AppSettings {
         let pairs = try db.query("SELECT key, value FROM app_settings;") { row in
             (row.text(0), row.text(1))
         }
         var dict: [String: String] = [:]
         for (k, v) in pairs { dict[k] = v }
+
+        let previewHeight = Int(dict["store_page_preview_height"] ?? "").map { min(1100, max(220, $0)) } ?? 420
+        let previewZoom = Int(dict["store_page_preview_zoom_percent"] ?? "").map { min(150, max(50, $0)) } ?? 100
+        let previewIdle = Int(dict["store_page_preview_idle_minutes"] ?? "").map { min(60, max(0, $0)) } ?? 2
+        let previewMuted: Bool
+        if let rawMuted = dict["store_page_preview_muted"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           rawMuted == "false" {
+            previewMuted = false
+        } else {
+            previewMuted = true
+        }
 
         return AppSettings(
             checkIntervalHours: Int(dict["check_interval_hours"] ?? "") ?? 24,
@@ -684,7 +747,13 @@ public final class DiscountRepository: @unchecked Sendable {
             viewLayout: ViewLayoutPreferences.fromJSON(dict["view_layout_json"]),
             launchAtLogin: (dict["launch_at_login"] ?? "false").lowercased() == "true",
             accentPalette: AccentPalette.parse(dict["accent_palette"]),
-            searchVerifiedStoresOnly: (dict["search_verified_stores_only"] ?? "false").lowercased() == "true"
+            searchVerifiedStoresOnly: (dict["search_verified_stores_only"] ?? "false").lowercased() == "true",
+            storePagePreviewExpanded: (dict["store_page_preview_expanded"] ?? "false").lowercased() == "true",
+            storePagePreviewHeight: previewHeight,
+            storePagePreviewAspectRatio: Self.normalizePreviewAspectRatio(dict["store_page_preview_aspect_ratio"]),
+            storePagePreviewZoomPercent: previewZoom,
+            storePagePreviewIdleMinutes: previewIdle,
+            storePagePreviewMuted: previewMuted
         )
     }
 
@@ -693,6 +762,44 @@ public final class DiscountRepository: @unchecked Sendable {
             INSERT INTO app_settings (key, value) VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value;
             """, [.text("accent_palette"), .text(palette.rawValue)])
+    }
+
+    public func saveStorePagePreviewState(expanded: Bool, height: Int) throws {
+        let clampedHeight = min(1100, max(220, height))
+        let entries: [(String, String)] = [
+            ("store_page_preview_expanded", expanded ? "true" : "false"),
+            ("store_page_preview_height", "\(clampedHeight)")
+        ]
+        try db.withTransaction {
+            for (key, value) in entries {
+                try db.run("""
+                    INSERT INTO app_settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                    """, [.text(key), .text(value)])
+            }
+        }
+    }
+
+    public func saveStorePagePreviewOptions(
+        aspectRatio: String,
+        zoomPercent: Int,
+        idleMinutes: Int,
+        muted: Bool
+    ) throws {
+        let entries: [(String, String)] = [
+            ("store_page_preview_aspect_ratio", Self.normalizePreviewAspectRatio(aspectRatio)),
+            ("store_page_preview_zoom_percent", "\(min(150, max(50, zoomPercent)))"),
+            ("store_page_preview_idle_minutes", "\(min(60, max(0, idleMinutes)))"),
+            ("store_page_preview_muted", muted ? "true" : "false")
+        ]
+        try db.withTransaction {
+            for (key, value) in entries {
+                try db.run("""
+                    INSERT INTO app_settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                    """, [.text(key), .text(value)])
+            }
+        }
     }
 
     public func saveSettings(_ settings: AppSettings) throws {
@@ -715,7 +822,13 @@ public final class DiscountRepository: @unchecked Sendable {
             ("view_layout_json", settings.viewLayout.toJSON()),
             ("launch_at_login", settings.launchAtLogin ? "true" : "false"),
             ("accent_palette", settings.accentPalette.rawValue),
-            ("search_verified_stores_only", settings.searchVerifiedStoresOnly ? "true" : "false")
+            ("search_verified_stores_only", settings.searchVerifiedStoresOnly ? "true" : "false"),
+            ("store_page_preview_expanded", settings.storePagePreviewExpanded ? "true" : "false"),
+            ("store_page_preview_height", "\(min(1100, max(220, settings.storePagePreviewHeight)))"),
+            ("store_page_preview_aspect_ratio", Self.normalizePreviewAspectRatio(settings.storePagePreviewAspectRatio)),
+            ("store_page_preview_zoom_percent", "\(min(150, max(50, settings.storePagePreviewZoomPercent)))"),
+            ("store_page_preview_idle_minutes", "\(min(60, max(0, settings.storePagePreviewIdleMinutes)))"),
+            ("store_page_preview_muted", settings.storePagePreviewMuted ? "true" : "false")
         ]
         try db.withTransaction {
             for (key, value) in entries {

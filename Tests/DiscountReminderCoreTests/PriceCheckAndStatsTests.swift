@@ -362,4 +362,155 @@ final class PriceCheckAndStatsTests: XCTestCase {
         XCTAssertEqual(try repo.getItemById(staleId)?.currentPriceCents, 19900)
         XCTAssertEqual(try repo.getItemById(freshId)?.currentPriceCents, 25000)
     }
+
+    func testBackupServiceRoundTripsGroupDetailsAndCustomSortOrder() throws {
+        let srcRepo = try DiscountRepository(databasePath: ":memory:")
+        let id1 = try srcRepo.insertItem(TrackedItem(
+            shopId: "amazon.de",
+            externalId: "ORD_A",
+            url: "https://www.amazon.de/dp/ORD_A",
+            title: "First Item",
+            currentPriceCents: 15000
+        ))
+        let id2 = try srcRepo.insertItem(TrackedItem(
+            shopId: "amazon.de",
+            externalId: "ORD_B",
+            url: "https://www.amazon.de/dp/ORD_B",
+            title: "Second Item",
+            currentPriceCents: 25000
+        ))
+        try srcRepo.saveItemsOrder([id2, id1])
+
+        let g1 = try srcRepo.createGroup(name: "Gifts", colorHex: "#FF9F0A", excludeFromTotal: true)
+        let g2 = try srcRepo.createGroup(name: "Audio", colorHex: "#BF5AF2", excludeFromTotal: false)
+        try srcRepo.saveGroupsOrder([g2.id, g1.id])
+        try srcRepo.setItemGroupMembership(itemId: id1, groupId: g1.id, isMember: true)
+        try srcRepo.setItemGroupMembership(itemId: id2, groupId: g2.id, isMember: true)
+
+        let json = try BackupService.exportJSON(repo: srcRepo)
+        let dstRepo = try DiscountRepository(databasePath: ":memory:")
+        let res = try BackupService.importJSON(json, into: dstRepo)
+        XCTAssertEqual(res.importedItems, 2)
+        XCTAssertEqual(res.importedGroups, 2)
+
+        let restoredGroups = try dstRepo.getAllGroups()
+        XCTAssertEqual(restoredGroups.map(\.name), ["Audio", "Gifts"])
+        XCTAssertEqual(restoredGroups[0].colorHex, "#BF5AF2")
+        XCTAssertEqual(restoredGroups[0].excludeFromTotal, false)
+        XCTAssertEqual(restoredGroups[1].colorHex, "#FF9F0A")
+        XCTAssertEqual(restoredGroups[1].excludeFromTotal, true)
+
+        let restoredItems = Dictionary(uniqueKeysWithValues: try dstRepo.getAllItems().map { ($0.externalId, $0) })
+        XCTAssertEqual(restoredItems["ORD_B"]?.sortOrder, 0)
+        XCTAssertEqual(restoredItems["ORD_A"]?.sortOrder, 1)
+    }
+
+    func testSemVerPrereleaseComparisonAndParsing() throws {
+        let p1 = try XCTUnwrap(GitHubUpdateService.tryParseSemVer("v0.8.0-preview-1"))
+        let p2 = try XCTUnwrap(GitHubUpdateService.tryParseSemVer("0.8.0-preview-2"))
+        let p10 = try XCTUnwrap(GitHubUpdateService.tryParseSemVer("0.8.0-preview-10"))
+        let stable = try XCTUnwrap(GitHubUpdateService.tryParseSemVer("0.8.0"))
+        let rev = try XCTUnwrap(GitHubUpdateService.tryParseSemVer("0.7.6.1"))
+        let base = try XCTUnwrap(GitHubUpdateService.tryParseSemVer("0.7.6"))
+
+        XCTAssertTrue(p1 < p2)
+        XCTAssertTrue(p2 < p10)
+        XCTAssertTrue(p10 < stable)
+        XCTAssertTrue(base < rev)
+        XCTAssertTrue(rev < p1)
+        XCTAssertTrue(GitHubUpdateService.isReleaseNewerThanCurrent(releaseTag: "0.8.0-preview-5", currentVersion: "0.8.0-preview-1"))
+        XCTAssertTrue(GitHubUpdateService.isReleaseNewerThanCurrent(releaseTag: "0.8.0", currentVersion: "0.8.0-preview-5"))
+        XCTAssertFalse(GitHubUpdateService.isReleaseNewerThanCurrent(releaseTag: "0.8.0-preview-5", currentVersion: "0.8.0"))
+    }
+
+    func testParseRepoMaintainerPermissionJSON() {
+        let admin = #"{"permissions":{"admin":true,"maintain":false,"push":false,"pull":true}}"#.data(using: .utf8)!
+        let maintain = #"{"permissions":{"admin":false,"maintain":true,"push":false,"pull":true}}"#.data(using: .utf8)!
+        let push = #"{"permissions":{"admin":false,"maintain":false,"push":true,"pull":true}}"#.data(using: .utf8)!
+        let pullOnly = #"{"permissions":{"admin":false,"maintain":false,"push":false,"pull":true}}"#.data(using: .utf8)!
+        let missing = #"{"full_name":"Riba007Z/WishPal"}"#.data(using: .utf8)!
+
+        XCTAssertTrue(GitHubUpdateService.parseRepoMaintainerPermissionJSON(admin))
+        XCTAssertTrue(GitHubUpdateService.parseRepoMaintainerPermissionJSON(maintain))
+        XCTAssertTrue(GitHubUpdateService.parseRepoMaintainerPermissionJSON(push))
+        XCTAssertFalse(GitHubUpdateService.parseRepoMaintainerPermissionJSON(pullOnly))
+        XCTAssertFalse(GitHubUpdateService.parseRepoMaintainerPermissionJSON(missing))
+    }
+
+    func testParseReleasesListJSONSelectsDraftAndPrereleaseForOwnerChannel() {
+        let listJSON = """
+        [
+          {
+            "tag_name": "v0.9.1",
+            "name": "WishPal v0.9.1",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/po6431/DiscountReminder/releases/tag/v0.9.1",
+            "assets": [
+              {
+                "name": "WishPal-macOS.zip",
+                "url": "https://api.github.com/repos/po6431/DiscountReminder/releases/assets/101",
+                "browser_download_url": "https://github.com/po6431/DiscountReminder/releases/download/v0.9.1/WishPal-macOS.zip"
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.9.2-preview-3",
+            "name": "WishPal v0.9.2-preview-3",
+            "draft": true,
+            "prerelease": true,
+            "html_url": "https://github.com/po6431/DiscountReminder/releases/tag/v0.9.2-preview-3",
+            "assets": [
+              {
+                "name": "WishPal-macOS.zip",
+                "url": "https://api.github.com/repos/po6431/DiscountReminder/releases/assets/202",
+                "browser_download_url": "https://github.com/po6431/DiscountReminder/releases/download/v0.9.2-preview-3/WishPal-macOS.zip"
+              }
+            ]
+          }
+        ]
+        """.data(using: .utf8)!
+
+        let parsed = GitHubUpdateService.parseReleasesListJSON(
+            listJSON,
+            currentVersion: "0.9.1",
+            currentVersionTag: "0.9.1"
+        )
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.isUpdateAvailable, true)
+        XCTAssertEqual(parsed?.latestTag, "v0.9.2-preview-3")
+        XCTAssertEqual(parsed?.isPrereleaseOrDraft, true)
+        XCTAssertEqual(parsed?.apiAssetURL, "https://api.github.com/repos/po6431/DiscountReminder/releases/assets/202")
+    }
+
+    func testOwnerPreviewCredentialStoreRoundTripAndEnvOverride() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WishPalCredTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("owner-preview.dat")
+
+        let store = OwnerPreviewCredentialStore(fileURL: fileURL, environmentProvider: { [:] })
+        XCTAssertFalse(store.hasSavedToken())
+        XCTAssertNil(store.loadToken())
+
+        try store.saveToken("ghp_testToken1234567890")
+        XCTAssertTrue(store.hasSavedToken())
+        XCTAssertEqual(store.loadToken(), "ghp_testToken1234567890")
+
+        // Stored bytes must be encrypted, not plaintext
+        let rawBytes = try Data(contentsOf: fileURL)
+        XCTAssertFalse(String(decoding: rawBytes, as: UTF8.self).contains("ghp_testToken1234567890"))
+
+        // Environment variable takes precedence over file
+        let envStore = OwnerPreviewCredentialStore(
+            fileURL: fileURL,
+            environmentProvider: { [OwnerPreviewCredentialStore.envVarName: "ghp_envOverride999"] }
+        )
+        XCTAssertTrue(envStore.hasSavedToken())
+        XCTAssertEqual(envStore.loadToken(), "ghp_envOverride999")
+
+        store.clearToken()
+        XCTAssertFalse(store.hasSavedToken())
+        XCTAssertNil(store.loadToken())
+    }
 }

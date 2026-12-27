@@ -272,6 +272,42 @@ final class ProductSearchServiceTests: XCTestCase {
         XCTAssertTrue(results[0].isUsed)
     }
 
+    func testParseKleinanzeigenSearchHtmlDoesNotConfusePostedDateWithPrice() {
+        let html = """
+        <html><body>
+          <article data-adid="3600418201" data-href="/s-anzeige/macbook-pro-14-m3/3600418201-278-1000">
+            <h2><a href="/s-anzeige/macbook-pro-14-m3/3600418201-278-1000">MacBook Pro 14 M3 Pro 18GB</a></h2>
+            <div class="aditem-main--top--right">11.12.2026</div>
+            <p class="aditem-main--middle--price-shipping--price">1.800 € VB</p>
+          </article>
+          <article data-adid="3600418202" data-href="/s-anzeige/macbook-pro-14-m3-ungrouped/3600418202-278-1000">
+            <h2><a href="/s-anzeige/macbook-pro-14-m3-ungrouped/3600418202-278-1000">MacBook Pro 14 M3 16GB</a></h2>
+            <div class="aditem-main--top--right">04.01.2026</div>
+            <p class="aditem-main--middle--price-shipping--price">1800 €</p>
+          </article>
+          <article data-adid="3600418203" data-href="/s-anzeige/macbook-pro-14-m3-spaced/3600418203-278-1000">
+            <h2><a href="/s-anzeige/macbook-pro-14-m3-spaced/3600418203-278-1000">MacBook Pro 14 M3 Space Black</a></h2>
+            <div class="aditem-main--top--right">05.02.2026</div>
+            <p class="aditem-main--middle--price-shipping--price">1 800 €</p>
+          </article>
+          <article data-adid="3600418204" data-href="/s-anzeige/macbook-pro-14-m3-vb/3600418204-278-1000">
+            <h2><a href="/s-anzeige/macbook-pro-14-m3-vb/3600418204-278-1000">MacBook Pro 14 M3 Only Date</a></h2>
+            <div class="aditem-main--top--right">11.12.2026</div>
+            <p class="aditem-main--middle--price-shipping--price">VB</p>
+          </article>
+        </body></html>
+        """
+
+        let results = ProductSearchService.parseKleinanzeigenSearchHtml(html, query: "macbook pro 14 m3")
+        XCTAssertEqual(results.count, 4)
+
+        let byTitle = Dictionary(uniqueKeysWithValues: results.map { ($0.title, $0) })
+        XCTAssertEqual(byTitle["MacBook Pro 14 M3 Pro 18GB"]?.priceCents, 180000)
+        XCTAssertEqual(byTitle["MacBook Pro 14 M3 16GB"]?.priceCents, 180000)
+        XCTAssertEqual(byTitle["MacBook Pro 14 M3 Space Black"]?.priceCents, 180000)
+        XCTAssertNil(byTitle["MacBook Pro 14 M3 Only Date"]?.priceCents)
+    }
+
     func testDeduplicateAndRankAndStoreBalancing() {
         let amazonClose = ProductSearchCandidate(
             title: "Razer Viper V3 Pro Wireless",

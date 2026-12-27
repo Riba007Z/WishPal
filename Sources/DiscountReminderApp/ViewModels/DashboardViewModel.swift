@@ -28,19 +28,30 @@ private final class WeakDashboardBox: @unchecked Sendable {
 
 @MainActor
 public final class DashboardViewModel: ObservableObject {
-    public static let appVersion = "0.7.7"
+    public static let appVersion = "0.9.1"
+    public static var currentVersionTag: String {
+        if let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return raw
+        }
+        return appVersion
+    }
     public static var appBuildNumber: Int {
         Int((Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "") ?? 0
     }
     public static var appVersionDisplay: String {
+        let ver = currentVersionTag
         let build = appBuildNumber
-        return build > 1 ? "v\(appVersion) (build \(build))" : "v\(appVersion)"
+        return build > 1 ? "v\(ver) (build \(build))" : "v\(ver)"
     }
     private var lastAppliedDockPalette: AccentPalette?
     private var lastAppliedTheme: AppThemePreference?
     private weak var mainWindow: NSWindow?
     private weak var popoverWindow: NSWindow?
     private var launchObserver: NSObjectProtocol?
+    private var terminateObserver: NSObjectProtocol?
+    private var versionTapCount: Int = 0
 
     // MARK: - Core dependencies
     public let repo: DiscountRepository
@@ -51,6 +62,8 @@ public final class DashboardViewModel: ObservableObject {
     public let comparisonService: MultiSourceComparisonService
     public let affiliateLinkService: AffiliateLinkService
     public let notificationManager = MacNotificationManager()
+    public let storePreviewController = StorePagePreviewController()
+    private let ownerPreviewStore = OwnerPreviewCredentialStore()
     private var scheduler: DailyCheckScheduler?
     private let updateService = GitHubUpdateService()
     private var extensionBridge: LocalExtensionBridge?
@@ -68,6 +81,7 @@ public final class DashboardViewModel: ObservableObject {
         didSet {
             if selectedItemId != oldValue {
                 loadSelectedItemDetails()
+                syncStorePagePreview()
             }
         }
     }
@@ -76,6 +90,12 @@ public final class DashboardViewModel: ObservableObject {
     @Published public var selectedSourceHistory: [Int64: [SourcePricePoint]] = [:]
     @Published public var chartRange: ChartRange = .all
     @Published public var isHistoryLogExpanded: Bool = false
+
+    // MARK: - Store Page Preview UI state (v0.9.1)
+    @Published public var isStorePagePreviewFullscreen: Bool = false
+    @Published public var isStorePreviewSettingsOpen: Bool = false
+    @Published public var storePreviewSettingsAnchoredTop: Bool = false
+    @Published public var activePreviewIsMenuBarPopover: Bool = false
 
     // MARK: - Sidebar filter / sort / multi-select
     @Published public var searchQuery: String = ""
@@ -129,6 +149,13 @@ public final class DashboardViewModel: ObservableObject {
     @Published public var browserCaptureInitialURL: String = "https://www.amazon.de"
     @Published public var shouldFocusSearchTrigger: Int = 0
 
+    // MARK: - Owner Preview Channel state (v0.8.0)
+    @Published public var isOwnerPreviewEnabled: Bool = false
+    @Published public var isOwnerPreviewPanelVisible: Bool = false
+    @Published public var ownerPreviewTokenInput: String = ""
+    @Published public var isVerifyingOwnerToken: Bool = false
+    @Published public var ownerPreviewStatusText: String?
+
     // MARK: - Banners & Undo
     @Published public var statusMessage: String?
     @Published public var statusIsError: Bool = false
@@ -152,6 +179,9 @@ public final class DashboardViewModel: ObservableObject {
     // MARK: - Initialization
 
     public init() {
+        // Safely migrate legacy DiscountReminder Application Support data to WishPal before opening DB or logs
+        _ = AppDataPaths.ensureInitialized()
+
         let database: DiscountRepository
         let usedInMemory: Bool
         let dbOpenError: String?
@@ -168,6 +198,7 @@ public final class DashboardViewModel: ObservableObject {
         }
         self.repo = database
         self.isUsingInMemoryDatabase = usedInMemory
+        self.isOwnerPreviewEnabled = ownerPreviewStore.hasSavedToken()
         let shops = ShopRegistry.makeDefault()
         self.shopRegistry = shops
         self.priceCheckService = PriceCheckService(
@@ -235,13 +266,23 @@ public final class DashboardViewModel: ObservableObject {
                 self.applyDockIcon(for: self.settings.accentPalette)
             }
         }
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: .wishPalAppWillTerminate,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.shutdown()
+            }
+        }
         if let first = filteredItems.first {
             selectedItemId = first.id
         }
+        syncStorePagePreview()
         notificationManager.requestAuthorizationIfPossible()
         extensionBridge?.start()
         scheduler?.start(intervalHours: settings.checkIntervalHours)
-        AppLogger.info("WishPal v\(Self.appVersion) launched with \(allItems.count) tracked item(s) [palette: \(settings.accentPalette.rawValue)]")
+        AppLogger.info("WishPal v\(Self.currentVersionTag) launched with \(allItems.count) tracked item(s) [palette: \(settings.accentPalette.rawValue)]")
 
         Task {
             let refreshed = await LiveCurrencyService.refreshRates()
@@ -255,9 +296,30 @@ public final class DashboardViewModel: ObservableObject {
         }
     }
 
+    public func shutdown() {
+        productSearchTask?.cancel()
+        usedSearchTask?.cancel()
+        comparisonTask?.cancel()
+        refreshTask?.cancel()
+        undoDismissTask?.cancel()
+        statusDismissTask?.cancel()
+        scheduler?.stop()
+        extensionBridge?.stop()
+        storePreviewController.dispose()
+    }
+
     deinit {
+        productSearchTask?.cancel()
+        usedSearchTask?.cancel()
+        comparisonTask?.cancel()
+        refreshTask?.cancel()
+        undoDismissTask?.cancel()
+        statusDismissTask?.cancel()
         if let launchObserver {
             NotificationCenter.default.removeObserver(launchObserver)
+        }
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
         }
     }
 
@@ -351,6 +413,11 @@ public final class DashboardViewModel: ObservableObject {
         switch option {
         case .recentlyAdded:
             return items.sorted { $0.createdUtc > $1.createdUtc }
+        case .custom:
+            return items.sorted {
+                if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
+                return $0.id > $1.id
+            }
         case .priorityHighToLow:
             return items.sorted {
                 if $0.priority != $1.priority { return $0.priority > $1.priority }
@@ -482,11 +549,21 @@ public final class DashboardViewModel: ObservableObject {
         if lastAppliedTheme != settings.theme {
             applyTheme(settings.theme)
         }
+        storePreviewController.updateOptions(
+            zoomPercent: settings.storePagePreviewZoomPercent,
+            idleMinutes: settings.storePagePreviewIdleMinutes,
+            muted: settings.storePagePreviewMuted
+        )
+        if !settings.viewLayout.showStorePagePreview {
+            isStorePagePreviewFullscreen = false
+            isStorePreviewSettingsOpen = false
+        }
         if selectedItemId != nil && !allItems.contains(where: { $0.id == selectedItemId }) {
             selectedItemId = filteredItems.first?.id
         } else {
             loadSelectedItemDetails()
         }
+        syncStorePagePreview()
     }
 
     public func loadSelectedItemDetails() {
@@ -901,16 +978,25 @@ public final class DashboardViewModel: ObservableObject {
         }
     }
 
+    private func applyLocalItemUpdate(id: Int64, transform: (inout TrackedItem) -> Void) {
+        if let idx = allItems.firstIndex(where: { $0.id == id }) {
+            var updated = allItems[idx]
+            transform(&updated)
+            allItems[idx] = updated
+        }
+    }
+
     public func toggleFavorite(_ item: TrackedItem) {
-        if runDB("Update favorite", { try repo.setItemFavorite(id: item.id, isFavorite: !item.isFavorite) }) {
-            reloadAll()
+        let nextFav = !item.isFavorite
+        if runDB("Update favorite", { try repo.setItemFavorite(id: item.id, isFavorite: nextFav) }) {
+            applyLocalItemUpdate(id: item.id) { $0.isFavorite = nextFav }
         }
     }
 
     public func toggleMute(_ item: TrackedItem) {
         let willMute = !item.isMuted
         if runDB("Update alert mute", { try repo.setItemMuted(id: item.id, isMuted: willMute) }) {
-            reloadAll()
+            applyLocalItemUpdate(id: item.id) { $0.isMuted = willMute }
             showStatus(willMute ? "Alerts muted for this item" : "Alerts unmuted")
         }
     }
@@ -933,7 +1019,7 @@ public final class DashboardViewModel: ObservableObject {
     public func updatePriority(_ item: TrackedItem, priority: Int) {
         let next = (item.priority == priority) ? 0 : priority
         if runDB("Update priority", { try repo.setItemPriority(id: item.id, priority: next) }) {
-            reloadAll()
+            applyLocalItemUpdate(id: item.id) { $0.priority = next }
         }
     }
 
@@ -1284,14 +1370,89 @@ public final class DashboardViewModel: ObservableObject {
         }
     }
 
-    public func assignItemByDrop(itemId: Int64, toGroupId groupId: Int64) {
+    public func assignItemByDrop(itemId: Int64, toGroupId groupId: Int64, sourceGroupId: Int64? = nil) {
         guard let group = groups.first(where: { $0.id == groupId }),
               let item = allItems.first(where: { $0.id == itemId }) else { return }
-        if runDB("Add item to group", {
+        if sourceGroupId == groupId { return }
+        if runDB("Move item to group", {
+            if let sourceGroupId, sourceGroupId != groupId {
+                try repo.setItemGroupMembership(itemId: itemId, groupId: sourceGroupId, isMember: false)
+            }
             try repo.setItemGroupMembership(itemId: itemId, groupId: groupId, isMember: true)
         }) {
             reloadAll()
-            showStatus("Added \"\(item.title)\" to \(group.name)")
+            showStatus(sourceGroupId != nil ? "Moved \"\(item.title)\" to \(group.name)" : "Added \"\(item.title)\" to \(group.name)")
+        }
+    }
+
+    public func removeItemFromGroup(itemId: Int64, groupId: Int64) {
+        guard let group = groups.first(where: { $0.id == groupId }),
+              let item = allItems.first(where: { $0.id == itemId }) else { return }
+        if runDB("Remove item from group", {
+            try repo.setItemGroupMembership(itemId: itemId, groupId: groupId, isMember: false)
+        }) {
+            reloadAll()
+            showStatus("Removed \"\(item.title)\" from \(group.name)")
+        }
+    }
+
+    public func reorderItem(
+        draggedItemId: Int64,
+        targetItemId: Int64,
+        sourceGroupId: Int64?,
+        targetGroupId: Int64?
+    ) {
+        guard draggedItemId != targetItemId else { return }
+
+        // 1. Update group membership if dragged across groups / ungrouped
+        if sourceGroupId != targetGroupId {
+            let groupUpdated = runDB("Move item between groups", {
+                if let src = sourceGroupId {
+                    try repo.setItemGroupMembership(itemId: draggedItemId, groupId: src, isMember: false)
+                }
+                if let dst = targetGroupId {
+                    try repo.setItemGroupMembership(itemId: draggedItemId, groupId: dst, isMember: true)
+                }
+            })
+            guard groupUpdated else { return }
+        }
+
+        // 2. Compute new global order from current sorted order
+        var orderedIds = sortItems(allItems, by: settings.sortOption).map(\.id)
+        guard let fromIndex = orderedIds.firstIndex(of: draggedItemId),
+              let toIndex = orderedIds.firstIndex(of: targetItemId) else {
+            reloadAll()
+            return
+        }
+        orderedIds.remove(at: fromIndex)
+        orderedIds.insert(draggedItemId, at: toIndex)
+
+        guard runDB("Save custom item order", {
+            try repo.saveItemsOrder(orderedIds)
+        }) else {
+            return
+        }
+
+        if settings.sortOption != .custom {
+            updateSettings { $0.sortOption = .custom }
+        }
+        reloadAll()
+    }
+
+    public func reorderGroup(draggedGroupId: Int64, targetGroupId: Int64) {
+        guard draggedGroupId != targetGroupId else { return }
+        var orderedIds = groups.map(\.id)
+        guard let fromIndex = orderedIds.firstIndex(of: draggedGroupId),
+              let toIndex = orderedIds.firstIndex(of: targetGroupId) else {
+            return
+        }
+        orderedIds.remove(at: fromIndex)
+        orderedIds.insert(draggedGroupId, at: toIndex)
+
+        if runDB("Save custom group order", {
+            try repo.saveGroupsOrder(orderedIds)
+        }) {
+            reloadAll()
         }
     }
 
@@ -1545,6 +1706,10 @@ public final class DashboardViewModel: ObservableObject {
         if window.appearance?.name != target?.name {
             window.appearance = target
         }
+        if window.isVisible {
+            activePreviewIsMenuBarPopover = isMenuBarPopover
+            syncStorePagePreview()
+        }
     }
 
     public func resolveMainWindow() -> NSWindow? {
@@ -1570,6 +1735,7 @@ public final class DashboardViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self else { return }
             self.applyTheme(self.settings.theme)
+            self.activePreviewIsMenuBarPopover = false
             if let window = self.resolveMainWindow() {
                 if window.isMiniaturized {
                     window.deminiaturize(nil)
@@ -1589,6 +1755,7 @@ public final class DashboardViewModel: ObservableObject {
                 }
             }
             NSApp.activate(ignoringOtherApps: true)
+            self.syncStorePagePreview()
         }
     }
 
@@ -1632,6 +1799,234 @@ public final class DashboardViewModel: ObservableObject {
 
     public func applyLayoutPreset(_ preset: ViewLayoutPreferences) {
         updateSettings { $0.viewLayout = preset }
+        if !preset.showStorePagePreview {
+            isStorePagePreviewFullscreen = false
+            isStorePreviewSettingsOpen = false
+            storePreviewController.hardUnload(statusMessage: "")
+        } else {
+            syncStorePagePreview()
+        }
+    }
+
+    // MARK: - Store Page Preview (v0.9.1)
+
+    public var storePagePreviewAspectRatioValue: CGFloat? {
+        switch settings.storePagePreviewAspectRatio {
+        case "16:10": return 1.6
+        case "16:9": return 16.0 / 9.0
+        case "4:3": return 4.0 / 3.0
+        case "Full": return nil
+        default: return 1.6
+        }
+    }
+
+    public func syncStorePagePreview(isMenuBarPopoverOverride: Bool? = nil) {
+        if let override = isMenuBarPopoverOverride {
+            activePreviewIsMenuBarPopover = override
+        }
+        let targetWindow: NSWindow? = activePreviewIsMenuBarPopover ? popoverWindow : resolveMainWindow()
+        let windowVisible: Bool
+        if let targetWindow {
+            windowVisible = targetWindow.isVisible && !targetWindow.isMiniaturized
+        } else {
+            windowVisible = NSApp?.windows.contains { $0.isVisible && !$0.isMiniaturized } ?? true
+        }
+        let windowActive = (NSApp?.isActive ?? true) && windowVisible
+        storePreviewController.syncState(
+            featureEnabled: settings.viewLayout.showStorePagePreview,
+            isExpanded: settings.storePagePreviewExpanded,
+            isFullscreen: isStorePagePreviewFullscreen,
+            windowVisible: windowVisible,
+            windowActive: windowActive,
+            isMenuBarPopover: activePreviewIsMenuBarPopover,
+            itemURL: selectedItem?.url
+        )
+    }
+
+    public func toggleStorePagePreviewExpanded(isMenuBarPopover: Bool) {
+        let nextExpanded = !settings.storePagePreviewExpanded
+        settings.storePagePreviewExpanded = nextExpanded
+        _ = runDB("Save store preview state", {
+            try repo.saveStorePagePreviewState(
+                expanded: nextExpanded,
+                height: settings.storePagePreviewHeight
+            )
+        })
+        syncStorePagePreview(isMenuBarPopoverOverride: isMenuBarPopover)
+    }
+
+    public func setStorePagePreviewHeight(_ height: Int, persist: Bool) {
+        let clamped = min(1100, max(220, height))
+        settings.storePagePreviewHeight = clamped
+        if persist {
+            _ = runDB("Save store preview height", {
+                try repo.saveStorePagePreviewState(
+                    expanded: settings.storePagePreviewExpanded,
+                    height: clamped
+                )
+            })
+        }
+    }
+
+    public func resetStorePagePreviewHeight() {
+        setStorePagePreviewHeight(420, persist: true)
+    }
+
+    public func setStorePagePreviewAspectRatio(_ ratio: String) {
+        let allowed: Set<String> = ["16:10", "16:9", "4:3", "Full"]
+        let normalized = allowed.contains(ratio) ? ratio : "16:10"
+        settings.storePagePreviewAspectRatio = normalized
+        persistStorePagePreviewOptions()
+    }
+
+    public func setStorePagePreviewZoomPercent(_ zoomPercent: Int) {
+        let clamped = min(150, max(50, zoomPercent))
+        settings.storePagePreviewZoomPercent = clamped
+        persistStorePagePreviewOptions()
+    }
+
+    public func setStorePagePreviewIdleMinutes(_ minutes: Int) {
+        let clamped = min(60, max(0, minutes))
+        settings.storePagePreviewIdleMinutes = clamped
+        persistStorePagePreviewOptions()
+    }
+
+    public func setStorePagePreviewMuted(_ muted: Bool) {
+        settings.storePagePreviewMuted = muted
+        persistStorePagePreviewOptions()
+    }
+
+    private func persistStorePagePreviewOptions() {
+        storePreviewController.updateOptions(
+            zoomPercent: settings.storePagePreviewZoomPercent,
+            idleMinutes: settings.storePagePreviewIdleMinutes,
+            muted: settings.storePagePreviewMuted
+        )
+        _ = runDB("Save store preview options", {
+            try repo.saveStorePagePreviewOptions(
+                aspectRatio: settings.storePagePreviewAspectRatio,
+                zoomPercent: settings.storePagePreviewZoomPercent,
+                idleMinutes: settings.storePagePreviewIdleMinutes,
+                muted: settings.storePagePreviewMuted
+            )
+        })
+    }
+
+    public func setShowStorePagePreview(_ enabled: Bool) {
+        updateSettings { $0.viewLayout.showStorePagePreview = enabled }
+        if !enabled {
+            isStorePagePreviewFullscreen = false
+            isStorePreviewSettingsOpen = false
+            storePreviewController.hardUnload(statusMessage: "")
+        } else {
+            syncStorePagePreview()
+        }
+    }
+
+    public func hideStorePagePreview() {
+        setShowStorePagePreview(false)
+    }
+
+    public func openStorePagePreviewFullscreen(isMenuBarPopover: Bool) {
+        closeAllPopovers()
+        if !settings.storePagePreviewExpanded {
+            settings.storePagePreviewExpanded = true
+            _ = runDB("Save store preview state", {
+                try repo.saveStorePagePreviewState(
+                    expanded: true,
+                    height: settings.storePagePreviewHeight
+                )
+            })
+        }
+        isStorePagePreviewFullscreen = true
+        syncStorePagePreview(isMenuBarPopoverOverride: isMenuBarPopover)
+    }
+
+    public func exitStorePagePreviewFullscreen() {
+        isStorePagePreviewFullscreen = false
+        if storePreviewSettingsAnchoredTop {
+            isStorePreviewSettingsOpen = false
+        }
+        syncStorePagePreview()
+    }
+
+    public func toggleStorePreviewSettings(anchoredTop: Bool) {
+        let next = !(isStorePreviewSettingsOpen && storePreviewSettingsAnchoredTop == anchoredTop)
+        closeAllPopovers()
+        storePreviewSettingsAnchoredTop = anchoredTop
+        isStorePreviewSettingsOpen = next
+    }
+
+    public func reloadStorePagePreview(isMenuBarPopover: Bool? = nil) {
+        if let isMenuBarPopover {
+            activePreviewIsMenuBarPopover = isMenuBarPopover
+        }
+        syncStorePagePreview()
+        storePreviewController.reload()
+    }
+
+    /// Proportionally expands the non-fullscreen main window upward when dragging the Store Page Preview top grip up.
+    /// Returns the actual height increase applied to the window so callers can compensate scroll offset if capped.
+    public func growMainWindowForPreviewResize(
+        startWindowFrame: NSRect,
+        previewGrowth: CGFloat,
+        newPreviewHeight: CGFloat,
+        persistWindowSize: Bool
+    ) -> CGFloat {
+        guard let window = resolveMainWindow(),
+              window.isVisible,
+              !window.styleMask.contains(.fullScreen) else {
+            return 0
+        }
+        guard previewGrowth > 0 else {
+            if persistWindowSize {
+                let w = Int(window.frame.width.rounded())
+                let h = Int(window.frame.height.rounded())
+                updateSettings {
+                    $0.widgetWidth = w
+                    $0.widgetHeight = h
+                }
+            }
+            return 0
+        }
+
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let maxWinH = max(460, min(1200, visible.height - 24))
+        let maxWinW = max(680, min(1800, visible.width - 24))
+
+        let desiredWinH = min(maxWinH, max(460, startWindowFrame.height + previewGrowth))
+        var desiredWinW = startWindowFrame.width
+        if let ratio = storePagePreviewAspectRatioValue {
+            let desiredPreviewW = (newPreviewHeight * ratio).rounded()
+            let neededWinW = (CGFloat(settings.sidebarWidth) * CGFloat(settings.uiScaleFactor) + desiredPreviewW + 56).rounded()
+            if neededWinW > startWindowFrame.width {
+                desiredWinW = min(maxWinW, neededWinW)
+            }
+        }
+
+        // AppKit origin is bottom-left: keeping origin.y anchored naturally grows the window upward
+        var newOriginX = startWindowFrame.origin.x
+        var newOriginY = startWindowFrame.origin.y
+        if newOriginY + desiredWinH > visible.maxY - 8 {
+            newOriginY = max(visible.minY + 8, visible.maxY - 8 - desiredWinH)
+        }
+        if newOriginX + desiredWinW > visible.maxX - 8 {
+            newOriginX = max(visible.minX + 8, visible.maxX - 8 - desiredWinW)
+        }
+
+        let targetFrame = NSRect(x: newOriginX, y: newOriginY, width: desiredWinW, height: desiredWinH)
+        window.setFrame(targetFrame, display: true, animate: false)
+
+        if persistWindowSize {
+            let w = Int(targetFrame.width.rounded())
+            let h = Int(targetFrame.height.rounded())
+            updateSettings {
+                $0.widgetWidth = w
+                $0.widgetHeight = h
+            }
+        }
+        return max(0, desiredWinH - startWindowFrame.height)
     }
 
     public func adjustUiScale(delta: Int) {
@@ -1803,6 +2198,66 @@ public final class DashboardViewModel: ObservableObject {
         showStatus(label)
     }
 
+    // MARK: - Owner Preview Channel (v0.8.0)
+
+    public func tapVersionLabel() {
+        if isOwnerPreviewEnabled {
+            isOwnerPreviewPanelVisible.toggle()
+            return
+        }
+        versionTapCount += 1
+        if versionTapCount >= 5 {
+            versionTapCount = 0
+            isOwnerPreviewPanelVisible = true
+            ownerPreviewStatusText = "Enter a GitHub token with repo read access to verify maintainer permissions."
+        }
+    }
+
+    public func closeOwnerPreviewPanel() {
+        isOwnerPreviewPanelVisible = false
+        versionTapCount = 0
+    }
+
+    public func verifyAndEnableOwnerPreview() async {
+        guard !isVerifyingOwnerToken else { return }
+        let token = ownerPreviewTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else {
+            ownerPreviewStatusText = "Please enter a GitHub personal access token."
+            return
+        }
+        isVerifyingOwnerToken = true
+        ownerPreviewStatusText = "Verifying maintainer permissions…"
+        defer { isVerifyingOwnerToken = false }
+
+        let verified = await updateService.verifyRepoMaintainer(githubToken: token)
+        guard verified else {
+            ownerPreviewStatusText = "Token does not have maintainer/push permissions on the WishPal repository."
+            return
+        }
+
+        do {
+            try ownerPreviewStore.saveToken(token)
+            ownerPreviewTokenInput = ""
+            isOwnerPreviewEnabled = true
+            ownerPreviewStatusText = "Owner Preview Channel enabled."
+            showStatus("Owner Preview Channel enabled")
+            await checkForUpdates(silent: false)
+        } catch {
+            ownerPreviewStatusText = "Could not save token: \(error.localizedDescription)"
+        }
+    }
+
+    public func disableOwnerPreview() {
+        ownerPreviewStore.clearToken()
+        ownerPreviewTokenInput = ""
+        isOwnerPreviewEnabled = ownerPreviewStore.hasSavedToken()
+        updateInfo = nil
+        ownerPreviewStatusText = isOwnerPreviewEnabled
+            ? "Environment token WISHPAL_PREVIEW_TOKEN is still set."
+            : "Owner Preview Channel disabled."
+        showStatus("Owner Preview Channel disabled")
+    }
+
     private static let lastReleaseDateKey = "dr_last_installed_asset_ts"
     private static let lastBuildNumberKey = "dr_last_installed_build_num"
 
@@ -1811,11 +2266,21 @@ public final class DashboardViewModel: ObservableObject {
         isCheckingUpdates = true
         defer { isCheckingUpdates = false }
 
+        let ownerToken = isOwnerPreviewEnabled ? ownerPreviewStore.loadToken() : nil
+        let includePreviews = isOwnerPreviewEnabled && (ownerToken?.isEmpty == false)
+
         if !silent {
-            updateStatusText = "Checking GitHub Releases…"
+            updateStatusText = includePreviews
+                ? "Checking Preview & GitHub Releases…"
+                : "Checking GitHub Releases…"
         }
 
-        if let info = await updateService.checkForUpdate(currentVersion: Self.appVersion) {
+        if let info = await updateService.checkForUpdate(
+            currentVersion: Self.appVersion,
+            includeOwnerPreviews: includePreviews,
+            githubToken: ownerToken,
+            currentVersionTag: Self.currentVersionTag
+        ) {
             let localBuild = Self.appBuildNumber
 
             let isBuildNewer: Bool
@@ -1836,7 +2301,7 @@ public final class DashboardViewModel: ObservableObject {
                 isAssetNewer = false
             }
 
-            AppLogger.info("Update check: local=\(Self.appVersion) (build \(localBuild)), remote=\(info.displayLabel), versionNewer=\(info.isUpdateAvailable), buildNewer=\(isBuildNewer), assetNewer=\(isAssetNewer)")
+            AppLogger.info("Update check: local=\(Self.currentVersionTag) (build \(localBuild)), remote=\(info.displayLabel), versionNewer=\(info.isUpdateAvailable), buildNewer=\(isBuildNewer), assetNewer=\(isAssetNewer), preview=\(info.isPrereleaseOrDraft)")
 
             if info.isUpdateAvailable || isBuildNewer || isAssetNewer {
                 let effective = UpdateCheckResult(
@@ -1847,12 +2312,20 @@ public final class DashboardViewModel: ObservableObject {
                     assetFileName: info.assetFileName,
                     publishedAt: info.publishedAt,
                     buildNumber: info.buildNumber,
-                    releaseVersion: info.releaseVersion
+                    releaseVersion: info.releaseVersion,
+                    apiAssetURL: info.apiAssetURL,
+                    isPrereleaseOrDraft: info.isPrereleaseOrDraft
                 )
                 updateInfo = effective
-                updateStatusText = "Update ready: \(effective.displayLabel)"
+                updateStatusText = effective.isPrereleaseOrDraft
+                    ? "Preview ready: \(effective.displayLabel)"
+                    : "Update ready: \(effective.displayLabel)"
                 if !silent {
-                    showStatus("Update available: \(effective.displayLabel)")
+                    showStatus(
+                        effective.isPrereleaseOrDraft
+                            ? "Preview \(effective.displayLabel) is available!"
+                            : "Update available: \(effective.displayLabel)"
+                    )
                 }
                 return
             } else {
@@ -1877,7 +2350,9 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     public func installAvailableUpdate(_ info: UpdateCheckResult) {
-        guard !isDownloadingUpdate, let downloadURL = info.downloadURL else { return }
+        let primaryURL = info.downloadURL ?? info.apiAssetURL
+        guard !isDownloadingUpdate, let downloadURL = primaryURL else { return }
+        let ownerToken = isOwnerPreviewEnabled ? ownerPreviewStore.loadToken() : nil
         isDownloadingUpdate = true
         updateDownloadProgress = 0
         updateStatusText = "Downloading \(info.displayLabel)…"
@@ -1889,7 +2364,9 @@ public final class DashboardViewModel: ObservableObject {
             do {
                 let archiveURL = try await updater.downloadAsset(
                     from: downloadURL,
-                    suggestedFileName: info.assetFileName
+                    suggestedFileName: info.assetFileName,
+                    githubToken: info.isPrereleaseOrDraft ? ownerToken : nil,
+                    apiAssetURL: info.isPrereleaseOrDraft ? info.apiAssetURL : nil
                 ) { progress in
                     Task { @MainActor in
                         weakBox.value?.updateDownloadProgress = progress
@@ -1934,6 +2411,7 @@ public final class DashboardViewModel: ObservableObject {
         isNotificationsOpen = false
         isCustomizeViewOpen = false
         isSettingsOpen = false
+        isStorePreviewSettingsOpen = false
     }
 
     public func triggerSearchFocus() {

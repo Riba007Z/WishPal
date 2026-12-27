@@ -56,6 +56,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var launchAtLogin: Bool
     public var accentPalette: AccentPalette
     public var searchVerifiedStoresOnly: Bool
+    public var storePagePreviewExpanded: Bool
+    public var storePagePreviewHeight: Int
+    public var storePagePreviewAspectRatio: String
+    public var storePagePreviewZoomPercent: Int
+    public var storePagePreviewIdleMinutes: Int
+    public var storePagePreviewMuted: Bool
 
     public init(
         checkIntervalHours: Int = 24,
@@ -73,10 +79,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
         uiScaleLevel: Int = 3,
         chartHeight: Int = 220,
         sidebarWidth: Int = 250,
-        viewLayout: ViewLayoutPreferences = .advanced,
+        viewLayout: ViewLayoutPreferences = .standard,
         launchAtLogin: Bool = false,
         accentPalette: AccentPalette = .emeraldTeal,
-        searchVerifiedStoresOnly: Bool = false
+        searchVerifiedStoresOnly: Bool = false,
+        storePagePreviewExpanded: Bool = false,
+        storePagePreviewHeight: Int = 420,
+        storePagePreviewAspectRatio: String = "16:10",
+        storePagePreviewZoomPercent: Int = 100,
+        storePagePreviewIdleMinutes: Int = 2,
+        storePagePreviewMuted: Bool = true
     ) {
         self.checkIntervalHours = checkIntervalHours
         self.theme = theme
@@ -97,6 +109,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.launchAtLogin = launchAtLogin
         self.accentPalette = accentPalette
         self.searchVerifiedStoresOnly = searchVerifiedStoresOnly
+        self.storePagePreviewExpanded = storePagePreviewExpanded
+        self.storePagePreviewHeight = storePagePreviewHeight
+        self.storePagePreviewAspectRatio = storePagePreviewAspectRatio
+        self.storePagePreviewZoomPercent = storePagePreviewZoomPercent
+        self.storePagePreviewIdleMinutes = storePagePreviewIdleMinutes
+        self.storePagePreviewMuted = storePagePreviewMuted
     }
 
     public static let `default` = AppSettings()

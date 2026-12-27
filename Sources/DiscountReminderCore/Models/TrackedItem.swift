@@ -25,6 +25,7 @@ public struct TrackedItem: Identifiable, Codable, Hashable, Sendable {
     public var ean: String?
     public var isMuted: Bool
     public var isInStock: Bool
+    public var sortOrder: Int
 
     public init(
         id: Int64 = 0,
@@ -50,7 +51,8 @@ public struct TrackedItem: Identifiable, Codable, Hashable, Sendable {
         notes: String? = nil,
         ean: String? = nil,
         isMuted: Bool = false,
-        isInStock: Bool = true
+        isInStock: Bool = true,
+        sortOrder: Int = 0
     ) {
         self.id = id
         self.shopId = shopId
@@ -76,6 +78,7 @@ public struct TrackedItem: Identifiable, Codable, Hashable, Sendable {
         self.ean = ean
         self.isMuted = isMuted
         self.isInStock = isInStock
+        self.sortOrder = sortOrder
     }
 
     public var isOutOfStock: Bool { !isInStock }

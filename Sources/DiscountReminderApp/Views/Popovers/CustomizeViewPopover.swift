@@ -73,6 +73,26 @@ public struct CustomizeViewPopover: View {
                     toggleRow("Daily history log", keyPath: \.showDailyHistoryLog)
                     toggleRow("Item notes", keyPath: \.showItemNotes)
                 }
+
+                Divider().overlay(Color.primary.opacity(0.08))
+
+                Group {
+                    Text("STORE PAGE").scaledFont(size: 10, weight: .semibold).foregroundStyle(.secondary)
+                    Toggle(
+                        isOn: Binding(
+                            get: { viewModel.settings.viewLayout.showStorePagePreview },
+                            set: { newValue in
+                                viewModel.setShowStorePagePreview(newValue)
+                            }
+                        )
+                    ) {
+                        Text("Live store page preview")
+                            .scaledFont(size: 12)
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .help("When unchecked, the Store Page Preview bar is hidden and no embedded browser is ever loaded.")
+                }
             }
             .padding(14)
         }
