@@ -1,0 +1,232 @@
+name: macOS Build & Test
+
+on:
+  push:
+    branches:
+      - apple
+  pull_request:
+    branches:
+      - apple
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-26-intel:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    outputs:
+      built: ${{ steps.mark-built.outputs.built }}
+      version: ${{ steps.mark-built.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Package .app bundle and .dmg
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" Packaging/Info.plist
+          chmod +x scripts/build-app.sh
+          ./scripts/build-app.sh --universal --dmg
+          cd dist && zip -r WishPal-macOS.zip WishPal.app
+
+      - name: Upload macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WishPal-macOS-26-intel
+          path: |
+            dist/WishPal-macOS.zip
+            dist/WishPal-macOS.dmg
+
+      - name: Mark build output
+        id: mark-built
+        run: |
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Packaging/Info.plist)"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-macos-15-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    outputs:
+      built: ${{ steps.mark-built.outputs.built }}
+      version: ${{ steps.mark-built.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Package .app bundle and .dmg
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" Packaging/Info.plist
+          chmod +x scripts/build-app.sh
+          ./scripts/build-app.sh --universal --dmg
+          cd dist && zip -r WishPal-macOS.zip WishPal.app
+
+      - name: Upload macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WishPal-macOS-15-intel
+          path: |
+            dist/WishPal-macOS.zip
+            dist/WishPal-macOS.dmg
+
+      - name: Mark build output
+        id: mark-built
+        run: |
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Packaging/Info.plist)"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-macos-26:
+    runs-on: macos-26
+    timeout-minutes: 30
+    outputs:
+      built: ${{ steps.mark-built.outputs.built }}
+      version: ${{ steps.mark-built.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Package .app bundle and .dmg
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" Packaging/Info.plist
+          chmod +x scripts/build-app.sh
+          ./scripts/build-app.sh --universal --dmg
+          cd dist && zip -r WishPal-macOS.zip WishPal.app
+
+      - name: Upload macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WishPal-macOS-26
+          path: |
+            dist/WishPal-macOS.zip
+            dist/WishPal-macOS.dmg
+
+      - name: Mark build output
+        id: mark-built
+        run: |
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Packaging/Info.plist)"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-xcode-27:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    outputs:
+      built: ${{ steps.mark-built.outputs.built }}
+      version: ${{ steps.mark-built.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Package .app bundle and .dmg
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" Packaging/Info.plist
+          chmod +x scripts/build-app.sh
+          ./scripts/build-app.sh --universal --dmg
+          cd dist && zip -r WishPal-macOS.zip WishPal.app
+
+      - name: Upload macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WishPal-macOS-xcode-27
+          path: |
+            dist/WishPal-macOS.zip
+            dist/WishPal-macOS.dmg
+
+      - name: Mark build output
+        id: mark-built
+        run: |
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Packaging/Info.plist)"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [build-macos-26-intel, build-macos-15-intel, build-macos-26, build-xcode-27]
+    if: >-
+      always() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/apple' &&
+      (
+        needs.build-macos-26-intel.outputs.built == 'true' ||
+        needs.build-macos-15-intel.outputs.built == 'true' ||
+        needs.build-macos-26.outputs.built == 'true' ||
+        needs.build-xcode-27.outputs.built == 'true'
+      )
+    steps:
+      - name: Download artifact (macos-26-intel)
+        if: needs.build-macos-26-intel.outputs.built == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: WishPal-macOS-26-intel
+          path: dist
+
+      - name: Download artifact (macos-15-intel)
+        if: needs.build-macos-26-intel.outputs.built != 'true' && needs.build-macos-15-intel.outputs.built == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: WishPal-macOS-15-intel
+          path: dist
+
+      - name: Download artifact (macos-26)
+        if: needs.build-macos-26-intel.outputs.built != 'true' && needs.build-macos-15-intel.outputs.built != 'true' && needs.build-macos-26.outputs.built == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: WishPal-macOS-26
+          path: dist
+
+      - name: Download artifact (xcode-27)
+        if: needs.build-macos-26-intel.outputs.built != 'true' && needs.build-macos-15-intel.outputs.built != 'true' && needs.build-macos-26.outputs.built != 'true' && needs.build-xcode-27.outputs.built == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: WishPal-macOS-xcode-27
+          path: dist
+
+      - name: Publish rolling release on push to apple
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build-macos-26-intel.outputs.version || needs.build-macos-15-intel.outputs.version || needs.build-macos-26.outputs.version || needs.build-xcode-27.outputs.version }}
+        run: |
+          ls -laR dist
+          ZIP_FILE="$(find dist -name 'WishPal-macOS.zip' | head -n 1)"
+          DMG_FILE="$(find dist -name 'WishPal-macOS.dmg' | head -n 1)"
+          test -f "$ZIP_FILE"
+          test -f "$DMG_FILE"
+          TAG="macos-latest"
+          TITLE="WishPal for macOS v${VERSION} (build ${GITHUB_RUN_NUMBER})"
+          NOTES="WishPal v${VERSION} build:${GITHUB_RUN_NUMBER} (synced with windows branch, commit ${GITHUB_SHA:0:7}). Download WishPal-macOS.zip or WishPal-macOS.dmg, or use Check Updates inside the app."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_FILE" "$DMG_FILE" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" "$ZIP_FILE" "$DMG_FILE" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --latest
+          fi
