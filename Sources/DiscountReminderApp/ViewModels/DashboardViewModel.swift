@@ -723,11 +723,6 @@ public final class DashboardViewModel: ObservableObject {
         syncStorePagePreview()
     }
 
-    public func selectItem(id: Int64?) {
-        guard selectedItemId != id else { return }
-        selectedItemId = id
-    }
-
     public func loadSelectedItemDetails() {
         guard let id = selectedItemId else {
             if !selectedHistory.isEmpty { selectedHistory = [] }

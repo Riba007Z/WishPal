@@ -59,7 +59,7 @@ public final class ProductThumbnailCache: @unchecked Sendable {
         }
 
         let image = await task.value
-        lock.withLock {
+        _ = lock.withLock {
             inFlight.removeValue(forKey: key)
         }
 
